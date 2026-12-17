@@ -68,11 +68,18 @@ export function createUpstream(slug: string, config: ServerConfig, logDir: strin
   };
   async function read(stdout: ReadableStream<Uint8Array>) {
     const buffer = new ReadBuffer();
-    for await (const chunk of stdout) {
-      buffer.append(Buffer.from(chunk));
-      for (let message = buffer.readMessage(); message; message = buffer.readMessage()) {
-        transport.onmessage?.(message);
+    const reader = stdout.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer.append(Buffer.from(value));
+        for (let message = buffer.readMessage(); message; message = buffer.readMessage()) {
+          transport.onmessage?.(message);
+        }
       }
+    } finally {
+      reader.releaseLock();
     }
     transport.onclose?.();
   }

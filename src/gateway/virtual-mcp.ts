@@ -159,6 +159,7 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
         if (bundle) admin.record(source, result instanceof Response ? result.status : 200, method);
         return result;
       } catch (cause) {
+        if (req.signal.aborted) throw cause;
         if (sources.get(source) === client) sources.delete(source);
         void client.close();
         const failure = cause instanceof UpstreamError ? cause : new UpstreamError(503);
@@ -187,6 +188,7 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
       const tools = await run(source, (client, signal) => client.list(signal));
       return [source, tools] as const;
     }));
+    req.signal.throwIfAborted();
     const catalogs = new Map<string, Map<string, Fields>>();
     for (const item of results) if (item.status === "fulfilled") catalogs.set(...item.value);
     // A partially offline bundle still serves its other members. Never replay failed tool calls.
@@ -227,8 +229,11 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
         response = await dispatch(req, target, principal);
       } else response = error(405, "Method not allowed");
     } catch (cause) {
-      const failure = cause instanceof UpstreamError ? cause : new UpstreamError(503);
-      response = error(failure.status, failure.message, id);
+      if (req.signal.aborted) response = new Response(null, { status: 499 });
+      else {
+        const failure = cause instanceof UpstreamError ? cause : new UpstreamError(503);
+        response = error(failure.status, failure.message, id);
+      }
     }
     admin.record(target.slug, response.status, method);
     return response;

@@ -11,9 +11,10 @@ export class UpstreamError extends Error {
 }
 
 // Consume only the matching reply, even if a server leaves the SSE stream open.
-async function resultOf(response: Response, id: string): Promise<Fields> {
+async function resultOf(response: Response, id: string, signal?: AbortSignal): Promise<Fields> {
   if (!response.ok || !response.body) {
     await response.body?.cancel();
+    signal?.throwIfAborted();
     throw new UpstreamError(response.status === 404 ? 404 : 503);
   }
   function result(message: unknown) {
@@ -38,6 +39,7 @@ async function resultOf(response: Response, id: string): Promise<Fields> {
     const reply = result(await response.json());
     if (reply) return reply;
   }
+  signal?.throwIfAborted();
   throw new UpstreamError(502);
 }
 
@@ -46,9 +48,16 @@ export function connectionKey(server: ServerConfig) {
   return JSON.stringify({ location, transport, targetUrl, command, args, cwd, env, headers });
 }
 
+interface PendingInit {
+  promise: Promise<void>;
+  controller: AbortController;
+  waiters: number;
+}
+
 // One client per (outer session, source). Only initialize is shared across concurrent requests.
 export class Upstream {
-  private ready?: Promise<void>;
+  private initialized = false;
+  private init?: PendingInit;
   private sessionId?: string;
   private readonly lifetime = new AbortController();
   readonly key: string;
@@ -63,14 +72,16 @@ export class Upstream {
     this.key = connectionKey(server);
   }
 
-  private send(signal: AbortSignal, rpc?: Fields) {
+  private send(signal: AbortSignal, rpc?: Fields, override?: { sessionId?: string; version?: string }) {
     signal.throwIfAborted();
     const current = this.options.registry().servers[this.slug];
     if (!current || this.key !== connectionKey(current)) throw new UpstreamError(404);
+    const sessionId = override ? override.sessionId : this.sessionId;
+    const version = override?.version ?? this.version;
     const headers = new Headers({ accept: "application/json, text/event-stream" });
     if (rpc) headers.set("content-type", "application/json");
-    if (this.sessionId) headers.set("mcp-session-id", this.sessionId);
-    if (rpc?.method !== "initialize") headers.set("mcp-protocol-version", this.version);
+    if (sessionId) headers.set("mcp-session-id", sessionId);
+    if (rpc?.method !== "initialize") headers.set("mcp-protocol-version", version);
     return this.proxy.forward(this.slug, new Request(this.options.publicOrigin, {
       method: rpc ? "POST" : "DELETE", signal, headers,
       body: rpc ? JSON.stringify({ jsonrpc: "2.0", ...rpc }) : undefined,
@@ -79,24 +90,86 @@ export class Upstream {
 
   private async initialize(signal: AbortSignal) {
     const id = crypto.randomUUID();
-    const response = await this.send(signal, {
-      method: "initialize", id,
-      params: { protocolVersion: this.version, capabilities: {}, clientInfo: { name: "mcp-hub", version: "1.0" } },
-    });
-    if (response.ok) this.sessionId = response.headers.get("mcp-session-id") ?? undefined;
-    const { protocolVersion } = await resultOf(response, id);
-    if (typeof protocolVersion !== "string" || !SUPPORTED_PROTOCOL_VERSIONS.includes(protocolVersion)) {
-      throw new UpstreamError(502);
+    let sessionId: string | undefined;
+    let protocolVersion = this.version;
+    try {
+      const response = await this.send(signal, {
+        method: "initialize", id,
+        params: { protocolVersion: this.version, capabilities: {}, clientInfo: { name: "mcp-hub", version: "1.0" } },
+      });
+      if (response.ok) sessionId = response.headers.get("mcp-session-id") ?? undefined;
+      const result = await resultOf(response, id, signal);
+      if (typeof result.protocolVersion !== "string" || !SUPPORTED_PROTOCOL_VERSIONS.includes(result.protocolVersion)) {
+        throw new UpstreamError(502);
+      }
+      protocolVersion = result.protocolVersion;
+      const ack = await this.send(
+        signal,
+        { method: "notifications/initialized" },
+        { sessionId, version: protocolVersion },
+      );
+      await ack.body?.cancel();
+      if (!ack.ok) {
+        signal.throwIfAborted();
+        throw new UpstreamError(ack.status === 404 ? 404 : 503);
+      }
+      signal.throwIfAborted();
+      this.sessionId = sessionId;
+      this.version = protocolVersion;
+      this.initialized = true;
+    } catch (cause) {
+      if (sessionId) {
+        await this.send(AbortSignal.timeout(2000), undefined, { sessionId, version: protocolVersion })
+          .then((res) => res.body?.cancel())
+          .catch(() => {});
+      }
+      throw cause;
     }
-    this.version = protocolVersion;
-    const ack = await this.send(signal, { method: "notifications/initialized" });
-    await ack.body?.cancel();
-    if (!ack.ok) throw new UpstreamError(ack.status === 404 ? 404 : 503);
   }
 
   async connect(req: Request, server: ServerConfig) {
     const signal = AbortSignal.any([req.signal, this.lifetime.signal, AbortSignal.timeout(server.timeoutMs ?? 60_000)]);
-    await (this.ready ??= this.initialize(signal));
+    signal.throwIfAborted();
+    if (this.initialized) return signal;
+
+    let current = this.init;
+    if (!current) {
+      const controller = new AbortController();
+      const initSignal = AbortSignal.any([controller.signal, this.lifetime.signal]);
+      const entry: PendingInit = {
+        controller,
+        waiters: 0,
+        promise: Promise.resolve(),
+      };
+      entry.promise = this.initialize(initSignal).finally(() => {
+        if (this.init === entry) this.init = undefined;
+      });
+      entry.promise.catch(() => {});
+      this.init = current = entry;
+    }
+
+    current.waiters += 1;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    aborted.catch(() => {});
+
+    try {
+      await Promise.race([current.promise, aborted]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      current.waiters -= 1;
+      if (current.waiters === 0 && !this.initialized) {
+        if (this.init === current) this.init = undefined;
+        current.controller.abort();
+      }
+    }
     signal.throwIfAborted();
     return signal;
   }
@@ -108,7 +181,7 @@ export class Upstream {
     for (;;) {
       const id = crypto.randomUUID();
       const response = await this.send(signal, { id, method: "tools/list", params: { cursor } });
-      const page = await resultOf(response, id);
+      const page = await resultOf(response, id, signal);
       if (!Array.isArray(page.tools)) throw new UpstreamError(502);
       for (const tool of page.tools) {
         if (!object(tool) || !toolName(tool.name) || tools.has(tool.name)) throw new UpstreamError(502);
@@ -126,6 +199,7 @@ export class Upstream {
     const response = await this.send(signal, { id, method: "tools/call", params });
     if (!response.ok) {
       await response.body?.cancel();
+      signal.throwIfAborted();
       throw new UpstreamError(response.status === 404 ? 404 : 503);
     }
     // Calls retain their original id and stream progress straight through, but not the inner session.
@@ -137,9 +211,10 @@ export class Upstream {
 
   async close() {
     if (this.lifetime.signal.aborted) return;
+    const inflight = this.init?.promise;
     this.lifetime.abort();
     try {
-      await this.ready?.catch(() => {});
+      await inflight?.catch(() => {});
       if (this.sessionId) {
         const response = await this.send(AbortSignal.timeout(2000));
         await response.body?.cancel();

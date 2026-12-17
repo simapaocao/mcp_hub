@@ -30,6 +30,7 @@ function fixture(slug: string) {
   const expired = new Set<string>();
   const hang = new Set<string>();
   const live = new Set<string>();
+  const intercept = new Map<string, (req: Request) => Promise<void> | void>();
   const upstream = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
@@ -38,6 +39,8 @@ function fixture(slug: string) {
       const rpc = req.method === "POST" ? await req.json() as { id: string | number; method: string; params?: Record<string, unknown> } : undefined;
       const method = rpc?.method ?? req.method;
       events.push({ source, method, sid, version: req.headers.get("mcp-protocol-version"), params: rpc?.params });
+      await intercept.get(`${source}:${method}`)?.(req);
+      if (req.signal.aborted) return new Response(null, { status: 499 });
       if (offline.has(source)) return new Response(null, { status: 503 });
       if (sid && (!live.has(sid) || expired.has(sid))) return new Response(null, { status: 404 });
       if (method === "DELETE") {
@@ -86,7 +89,7 @@ function fixture(slug: string) {
   const gateway = createMcp({ publicOrigin: issuer, adminPassword: "test", dbPath: ":memory:", registry: () => registry }, admin);
   const target = { slug, issuer, resource: `${issuer}/mcp/${slug}` };
   const auth: Principal = { resource: target.resource, grantId: "grant", clientId: "client", scopes: ["mcp:read"] };
-  async function send(message: unknown, sid?: string, principal = auth) {
+  async function send(message: unknown, sid?: string, principal = auth, signal?: AbortSignal) {
     const headers = new Headers({ "content-type": "application/json", accept: "application/json, text/event-stream" });
     if (sid) {
       headers.set("mcp-session-id", sid);
@@ -94,7 +97,7 @@ function fixture(slug: string) {
     }
     const method = message === "GET" || message === "DELETE" ? message : "POST";
     const body = method !== "POST" ? undefined : typeof message === "string" ? message : JSON.stringify(message);
-    return gateway.handle(new Request(target.resource, { method, body, headers }), target, principal);
+    return gateway.handle(new Request(target.resource, { method, body, headers, signal }), target, principal);
   }
   async function open() {
     const init = await send(initialize);
@@ -105,7 +108,7 @@ function fixture(slug: string) {
     expect((await send(initialized, id)).status).toBe(202);
     return id;
   }
-  return { send, open, auth, events, audit, writes, disabled, blocked, registry, offline, expired, live, hang,
+  return { send, open, auth, events, audit, writes, disabled, blocked, registry, offline, expired, live, hang, intercept,
     [Symbol.dispose]() { gateway.close(); void upstream.stop(true); },
   };
 }
@@ -264,3 +267,110 @@ test("trimmed list times out if SSE never supplies its matching response", async
   expect(f.events.some((hit) => hit.method === "tools/list")).toBe(true);
   await f.send("DELETE", sid);
 }, 3000);
+
+test("concurrent initialize survives single-caller cancellation whether initiator or joiner aborts", async () => {
+  for (const abortFirst of [true, false]) {
+    using f = fixture("a");
+    const sid = await f.open();
+    let entered!: () => void;
+    const seen = new Promise<void>((resolve) => { entered = resolve; });
+    let releaseInit!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseInit = resolve; });
+    let initSignalAborted = false;
+
+    f.intercept.set("a:initialize", async (req) => {
+      req.signal.addEventListener("abort", () => { initSignalAborted = true; }, { once: true });
+      entered();
+      await gate;
+    });
+
+    const first = new AbortController();
+    const second = new AbortController();
+    const p1 = f.send(list, sid, f.auth, first.signal);
+    await seen;
+    const p2 = f.send({ ...list, id: 9 }, sid, f.auth, second.signal);
+    await Bun.sleep(15);
+
+    if (abortFirst) {
+      first.abort();
+      expect((await p1).status).toBe(499);
+      expect(initSignalAborted).toBe(false);
+      releaseInit();
+      const r2 = await p2;
+      expect(r2.status).toBe(200);
+      expect(await r2.json()).toMatchObject({ result: { tools: [tool("read"), tool("later")] } });
+    } else {
+      second.abort();
+      expect((await p2).status).toBe(499);
+      expect(initSignalAborted).toBe(false);
+      releaseInit();
+      const r1 = await p1;
+      expect(r1.status).toBe(200);
+      expect(await r1.json()).toMatchObject({ result: { tools: [tool("read"), tool("later")] } });
+    }
+
+    expect(f.events.filter((hit) => hit.method === "initialize")).toHaveLength(1);
+    expect(f.events.filter((hit) => hit.method === "DELETE")).toHaveLength(0);
+    expect(f.live.size).toBe(1);
+    await f.send("DELETE", sid);
+    expect(f.live.size).toBe(0);
+  }
+});
+
+test("aborting all concurrent initializers cancels upstream handshake, cleans up orphan session and recovers", async () => {
+  using f = fixture("a");
+  const sid = await f.open();
+
+  let enteredInit!: () => void;
+  const seenInit = new Promise<void>((resolve) => { enteredInit = resolve; });
+  let upstreamAborted!: () => void;
+  const abortedInit = new Promise<void>((resolve) => { upstreamAborted = resolve; });
+
+  f.intercept.set("a:initialize", async (req) => {
+    enteredInit();
+    await new Promise<void>((resolve) => {
+      req.signal.addEventListener("abort", () => { upstreamAborted(); resolve(); }, { once: true });
+    });
+  });
+
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const r1 = f.send(list, sid, f.auth, c1.signal);
+  await seenInit;
+  const r2 = f.send({ ...list, id: 10 }, sid, f.auth, c2.signal);
+  await Bun.sleep(15);
+
+  c1.abort();
+  expect((await r1).status).toBe(499);
+  c2.abort();
+  expect((await r2).status).toBe(499);
+  await abortedInit;
+  f.intercept.delete("a:initialize");
+
+  let enteredAck!: () => void;
+  const seenAck = new Promise<void>((resolve) => { enteredAck = resolve; });
+  f.intercept.set("a:notifications/initialized", async (req) => {
+    enteredAck();
+    await new Promise<void>((resolve) => {
+      req.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  });
+
+  const c3 = new AbortController();
+  const r3 = f.send(list, sid, f.auth, c3.signal);
+  await seenAck;
+  expect(f.live.size).toBe(1);
+  c3.abort();
+  expect((await r3).status).toBe(499);
+  await Bun.sleep(30);
+  expect(f.live.size).toBe(0);
+  expect(f.events.some((hit) => hit.method === "DELETE")).toBe(true);
+  f.intercept.delete("a:notifications/initialized");
+
+  const ok = await f.send(list, sid);
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ result: { tools: [tool("read"), tool("later")] } });
+  expect(f.live.size).toBe(1);
+  await f.send("DELETE", sid);
+  expect(f.live.size).toBe(0);
+});
