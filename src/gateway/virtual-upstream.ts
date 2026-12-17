@@ -58,6 +58,8 @@ interface PendingInit {
 export class Upstream {
   private initialized = false;
   private init?: PendingInit;
+  private active = 0;
+  private readonly cleanups = new Set<Promise<void>>();
   private sessionId?: string;
   private readonly lifetime = new AbortController();
   readonly key: string;
@@ -118,17 +120,36 @@ export class Upstream {
       this.version = protocolVersion;
       this.initialized = true;
     } catch (cause) {
-      if (sessionId) {
-        await this.send(AbortSignal.timeout(2000), undefined, { sessionId, version: protocolVersion })
-          .then((res) => res.body?.cancel())
-          .catch(() => {});
+      if (sessionId && !(cause instanceof UpstreamError && cause.status === 404)) {
+        const cleanup = Promise.resolve()
+          .then(async () => {
+            const res = await this.send(AbortSignal.timeout(2000), undefined, { sessionId, version: protocolVersion });
+            await res.body?.cancel();
+          })
+          .catch(() => {})
+          .finally(() => {
+            this.cleanups.delete(cleanup);
+          });
+        this.cleanups.add(cleanup);
       }
       throw cause;
     }
   }
 
-  async connect(req: Request, server: ServerConfig) {
-    const signal = AbortSignal.any([req.signal, this.lifetime.signal, AbortSignal.timeout(server.timeoutMs ?? 60_000)]);
+  enter() {
+    this.active += 1;
+  }
+
+  leave() {
+    this.active = Math.max(0, this.active - 1);
+    return this.active;
+  }
+
+  async connect(req: Request, serverOrTimeout?: ServerConfig | AbortSignal) {
+    const timeout = serverOrTimeout instanceof AbortSignal
+      ? serverOrTimeout
+      : AbortSignal.timeout(serverOrTimeout?.timeoutMs ?? 60_000);
+    const signal = AbortSignal.any([req.signal, this.lifetime.signal, timeout]);
     signal.throwIfAborted();
     if (this.initialized) return signal;
 
@@ -215,6 +236,7 @@ export class Upstream {
     this.lifetime.abort();
     try {
       await inflight?.catch(() => {});
+      if (this.cleanups.size) await Promise.all([...this.cleanups]);
       if (this.sessionId) {
         const response = await this.send(AbortSignal.timeout(2000));
         await response.body?.cancel();

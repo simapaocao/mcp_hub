@@ -153,18 +153,27 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
         client = new Upstream(options, proxy, source, version, config);
         sources.set(source, client);
       }
+      const timeout = AbortSignal.timeout(config.timeoutMs ?? 60_000);
+      client.enter();
+      let left = false;
       try {
-        const signal = await client.connect(req, config);
+        const signal = await client.connect(req, timeout);
         const result = await action(client, signal);
         if (bundle) admin.record(source, result instanceof Response ? result.status : 200, method);
         return result;
       } catch (cause) {
+        const remaining = client.leave();
+        left = true;
         if (req.signal.aborted) throw cause;
-        if (sources.get(source) === client) sources.delete(source);
-        void client.close();
+        if (!(timeout.aborted && remaining > 0)) {
+          if (sources.get(source) === client) sources.delete(source);
+          void client.close();
+        }
         const failure = cause instanceof UpstreamError ? cause : new UpstreamError(503);
         if (bundle) admin.record(source, failure.status, method);
         throw failure;
+      } finally {
+        if (!left) client.leave();
       }
     }
 

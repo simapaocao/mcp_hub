@@ -30,7 +30,9 @@ function fixture(slug: string) {
   const expired = new Set<string>();
   const hang = new Set<string>();
   const live = new Set<string>();
+  const customInitSseDelay = new Map<string, number>();
   const intercept = new Map<string, (req: Request) => Promise<void> | void>();
+  const respond = new Map<string, (req: Request, rpc?: Record<string, unknown>) => Promise<Response | undefined> | Response | undefined>();
   const upstream = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
@@ -41,6 +43,8 @@ function fixture(slug: string) {
       events.push({ source, method, sid, version: req.headers.get("mcp-protocol-version"), params: rpc?.params });
       await intercept.get(`${source}:${method}`)?.(req);
       if (req.signal.aborted) return new Response(null, { status: 499 });
+      const override = await respond.get(`${source}:${method}`)?.(req, rpc);
+      if (override) return override;
       if (offline.has(source)) return new Response(null, { status: 503 });
       if (sid && (!live.has(sid) || expired.has(sid))) return new Response(null, { status: 404 });
       if (method === "DELETE") {
@@ -54,6 +58,23 @@ function fixture(slug: string) {
       const reply = (result: unknown) => ({ jsonrpc: "2.0", id: rpc?.id, result });
       if (method === "initialize") {
         live.add(session);
+        const delayMs = customInitSseDelay.get(source);
+        if (delayMs !== undefined) {
+          headers.set("content-type", "text/event-stream; charset=utf-8");
+          const body = reply({ protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: source, version: "1" } });
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(": init-open\r\n\r\n"));
+              const timer = setTimeout(() => {
+                try {
+                  controller.enqueue(new TextEncoder().encode(`event: message\r\ndata: ${JSON.stringify(body)}\r\n\r\n`));
+                  controller.close();
+                } catch {}
+              }, delayMs);
+              req.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+            },
+          }), { headers });
+        }
         return Response.json(reply({ protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: source, version: "1" } }), { headers });
       }
       if (method === "tools/list") {
@@ -108,7 +129,7 @@ function fixture(slug: string) {
     expect((await send(initialized, id)).status).toBe(202);
     return id;
   }
-  return { send, open, auth, events, audit, writes, disabled, blocked, registry, offline, expired, live, hang, intercept,
+  return { send, open, auth, events, audit, writes, disabled, blocked, registry, offline, expired, live, hang, intercept, respond, customInitSseDelay,
     [Symbol.dispose]() { gateway.close(); void upstream.stop(true); },
   };
 }
@@ -374,3 +395,92 @@ test("aborting all concurrent initializers cancels upstream handshake, cleans up
   await f.send("DELETE", sid);
   expect(f.live.size).toBe(0);
 });
+
+test("staggered caller timeout (A@0ms 400ms, B@250ms 400ms, init@500ms) fails A with 503 while B succeeds with 200", async () => {
+  using f = fixture("a");
+  f.registry.servers.a.timeoutMs = 400;
+  f.customInitSseDelay.set("a", 500);
+  const sid = await f.open();
+
+  const startedAt = performance.now();
+  const reqA = f.send(list, sid);
+  await Bun.sleep(250);
+  const reqB = f.send({ ...list, id: 12 }, sid);
+
+  const resA = await reqA;
+  const elapsedA = performance.now() - startedAt;
+  expect(resA.status).toBe(503);
+  expect(elapsedA).toBeLessThan(490);
+
+  const resB = await reqB;
+  expect(resB.status).toBe(200);
+  expect(await resB.json()).toMatchObject({ result: { tools: [tool("read"), tool("later")] } });
+  expect(f.events.filter((hit) => hit.method === "initialize")).toHaveLength(1);
+  expect(f.events.filter((hit) => hit.method === "DELETE")).toHaveLength(0);
+
+  // Subsequent request reuses the healthy initialized upstream without re-initializing
+  const resC = await f.send({ ...list, id: 13 }, sid);
+  expect(resC.status).toBe(200);
+  expect(f.events.filter((hit) => hit.method === "initialize")).toHaveLength(1);
+  await f.send("DELETE", sid);
+}, 5000);
+
+test("concurrent tool call timeout on an active session does not abort sibling in-flight calls", async () => {
+  using f = fixture("a");
+  f.registry.servers.a.timeoutMs = 220;
+  const sid = await f.open();
+  expect((await f.send(list, sid)).status).toBe(200);
+
+  f.respond.set("a:tools/call", async (req, rpc) => {
+    const q = (rpc?.params as { arguments?: { q?: string } } | undefined)?.arguments?.q;
+    const waitMs = q === "slow" ? 400 : 180;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, waitMs);
+      req.signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+    });
+    if (req.signal.aborted) return new Response(null, { status: 499 });
+    return Response.json({ jsonrpc: "2.0", id: rpc?.id, result: { content: [{ type: "text", text: q }] } });
+  });
+
+  const pSlow = f.send({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "read", arguments: { q: "slow" } } }, sid);
+  await Bun.sleep(100);
+  const pFast = f.send({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "read", arguments: { q: "fast" } } }, sid);
+
+  expect((await pSlow).status).toBe(503);
+  const rFast = await pFast;
+  expect(rFast.status).toBe(200);
+  expect(await rFast.json()).toMatchObject({ id: 22, result: { content: [{ type: "text", text: "fast" }] } });
+  expect(f.events.filter((hit) => hit.method === "DELETE")).toHaveLength(0);
+  await f.send("DELETE", sid);
+}, 5000);
+
+test("slow or hanging orphan session cleanup never masks upstream 404 or 502 status codes", async () => {
+  using f = fixture("a");
+  f.registry.servers.a.timeoutMs = 250;
+  const sid = await f.open();
+
+  // Make DELETE hang for 800ms (> timeoutMs 250ms) and make notifications/initialized return 404 (and then 502)
+  f.respond.set("a:DELETE", async () => {
+    await Bun.sleep(800);
+    return new Response(null, { status: 204 });
+  });
+  f.respond.set("a:notifications/initialized", () => new Response(null, { status: 404 }));
+
+  const t0 = performance.now();
+  const r404 = await f.send(list, sid);
+  const dt404 = performance.now() - t0;
+  expect(r404.status).toBe(404);
+  expect(dt404).toBeLessThan(200);
+
+  // Also check non-404 error where orphan DELETE IS scheduled in background: original 503 returns immediately without waiting 800ms
+  f.respond.set("a:notifications/initialized", () => new Response(null, { status: 500 }));
+  const t1 = performance.now();
+  const r503 = await f.send(list, sid);
+  const dt503 = performance.now() - t1;
+  expect(r503.status).toBe(503);
+  expect(dt503).toBeLessThan(200);
+
+  f.respond.clear();
+  expect((await f.send(list, sid)).status).toBe(200);
+  await f.send("DELETE", sid);
+}, 5000);
