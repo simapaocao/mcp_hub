@@ -6,6 +6,9 @@ import { createMcp } from "./virtual-mcp";
 const MCP_HEADERS = "Accept, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID";
 const METHODS = "GET, POST, DELETE, OPTIONS";
 const METADATA = /^\/\.well-known\/(oauth-protected-resource|oauth-authorization-server|openid-configuration)(\/.*)?$/;
+const SCOPED_OAUTH = /^\/mcp\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\/(oauth\/(?:authorize|token|revoke|register)|\.well-known\/(?:oauth-protected-resource|oauth-authorization-server|openid-configuration))$/;
+const PATH_SECRET = /^\/mcp\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\/s\/([A-Za-z0-9_-]{24,256})$/;
+const SUB_SECRET = /^\/mcp\/s\/([A-Za-z0-9_-]{24,256})$/;
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 function origin(value: string): URL {
@@ -47,6 +50,12 @@ async function boundedRequest(req: Request, url: string, mcp: boolean): Promise<
   if (mcp) {
     headers.delete("Authorization");
     headers.delete("Cookie");
+    if (req.method === "POST") {
+      const accept = (headers.get("Accept") ?? "").toLowerCase();
+      if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+        headers.set("Accept", "application/json, text/event-stream");
+      }
+    }
   }
   if (Number(headers.get("Content-Length")) > limit) return new Response(null, { status: 413 });
   headers.delete("Content-Length");
@@ -105,6 +114,44 @@ export function createGateway(options: GatewayOptions) {
     }
 
     const registry = options.registry();
+
+    // 1. Secret-path unauthenticated Team MCP endpoints (/mcp/<slug>/s/<token> or subdomain /mcp/s/<token>)
+    const secretMatch = subdomain ? SUB_SECRET.exec(pathname) : PATH_SECRET.exec(pathname);
+    if (secretMatch) {
+      const secretSlug = subdomain ? subdomain : secretMatch[1]!;
+      const secretToken = subdomain ? secretMatch[1]! : secretMatch[2]!;
+      if (!registered(registry, secretSlug) || !admin.isEnabled(secretSlug)) return missing();
+      if (req.method === "OPTIONS") return new Response(null, { status: 204 });
+      if (!["GET", "POST", "DELETE"].includes(req.method)) {
+        return new Response(null, { status: 405, headers: { Allow: METHODS } });
+      }
+      const secretTarget: Target = {
+        issuer,
+        slug: secretSlug,
+        resource: issuer + (subdomain ? "/mcp" : `/mcp/${secretSlug}`),
+      };
+      const principal = admin.verifyTeamToken(secretSlug, secretToken, secretTarget.resource);
+      if (!principal) return missing();
+      if (req.method === "POST" && !/^application\/json\s*(?:;|$)/i.test(req.headers.get("Content-Type") ?? "")) {
+        return new Response(null, { status: 415 });
+      }
+      const request = await boundedRequest(req, secretTarget.resource, true);
+      return request instanceof Response ? request : mcp.handle(request, secretTarget, principal);
+    }
+
+    // 2. Scoped OAuth 2.0 & discovery routes (/mcp/<slug>/oauth/* and /mcp/<slug>/.well-known/*)
+    const scopedMatch = !subdomain ? SCOPED_OAUTH.exec(pathname) : null;
+    if (scopedMatch) {
+      const scopedSlug = scopedMatch[1]!;
+      if (!registered(registry, scopedSlug) || !admin.isEnabled(scopedSlug)) return missing();
+      if (req.method === "OPTIONS") return new Response(null, { status: 204 });
+      const scopedTarget: Target = { issuer, slug: scopedSlug, resource: `${issuer}/mcp/${scopedSlug}` };
+      const request = await boundedRequest(req, publicUrl, false);
+      if (request instanceof Response) return request;
+      return (await oauth.handle(request, issuer, scopedTarget)) ?? missing();
+    }
+
+    // 3. Standard OAuth 2.1 discovery, /oauth/* and Bearer-protected /mcp endpoints
     const metadata = METADATA.exec(pathname);
     const oauthPath = pathname.startsWith("/oauth/");
     let path = metadata ? metadata[2] : oauthPath ? undefined : pathname;
@@ -154,7 +201,10 @@ export function createGateway(options: GatewayOptions) {
       const host = authority(req, url, base);
       if (!host) return new Response("Invalid Host", { status: 400 });
       const source = req.headers.get("Origin");
-      const privatePage = /^\/admin(?:\/|$)/.test(url.pathname) || url.pathname === "/oauth/authorize";
+      const privatePage =
+        /^\/admin(?:\/|$)/.test(url.pathname) ||
+        url.pathname === "/oauth/authorize" ||
+        /^\/mcp\/[^/]+\/oauth\/authorize$/.test(url.pathname);
       if (source !== null && source !== host.issuer && (privatePage || !allowed.has(source))) {
         return new Response("Forbidden Origin", { status: 403 });
       }

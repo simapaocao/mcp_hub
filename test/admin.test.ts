@@ -674,4 +674,117 @@ describe("audit and persistence", () => {
     const res = await admin.handle(request(HTTPS_ORIGIN, "/admin"));
     expect(res.status).toBe(503);
   });
+
+  test("manages static and dynamic Team secret endpoints with one-time display, hashed SQLite persistence and switch gating", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hub-admin-team-"));
+    const dbPath = join(dir, "admin.sqlite");
+    const staticToken = "static_team_secret_token_1234567890";
+    try {
+      for (const bad of [
+        [{ slug: "xhs", token: "too-short" }],
+        [{ slug: "BAD_SLUG", token: staticToken }],
+        [{ slug: "xhs", token: staticToken, scopes: ["invalid"] }],
+        [{ slug: "xhs", token: staticToken }, { slug: "paper", token: staticToken }],
+      ]) {
+        expect(() => makeFixture({ teamEndpoints: bad })).toThrow();
+      }
+
+      const first = makeFixture({
+        dbPath,
+        teamEndpoints: [{ slug: "paper", token: staticToken, label: "Static Team", scopes: ["mcp:write"] }],
+      });
+      // Static endpoint normalizes mcp:read alongside mcp:write and only matches its configured slug
+      expect(first.admin.verifyTeamToken("paper", staticToken, "https://hub.example/mcp/paper")).toMatchObject({
+        clientId: "team:Static Team",
+        scopes: ["mcp:read", "mcp:write"],
+      });
+      expect(first.admin.verifyTeamToken("xhs", staticToken, "https://hub.example/mcp/xhs")).toBeNull();
+
+      const s1 = await session(first.admin);
+      expect(s1.html).not.toContain(staticToken);
+      expect(s1.html).toContain("Static Team");
+
+      // Config-disabled and unknown slugs cannot create dynamic team endpoints
+      const postAdmin = (path: string, fields: Record<string, string>, cookie = s1.cookie) =>
+        first.admin.handle(
+          request(HTTPS_ORIGIN, path, {
+            method: "POST",
+            headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookie },
+            body: form(fields),
+          }),
+        );
+      expect((await postAdmin("/admin/team-create", { csrf: s1.csrf, slug: "disabled", access: "read" })).status).toBe(409);
+      expect((await postAdmin("/admin/team-create", { csrf: s1.csrf, slug: "missing", access: "read" })).status).toBe(404);
+      expect((await postAdmin("/admin/team-revoke", { csrf: s1.csrf, id: "static-1" })).status).toBe(404);
+
+      const createRes = await postAdmin("/admin/team-create", {
+        csrf: s1.csrf,
+        slug: "xhs",
+        label: "Marketing <Team>",
+        access: "write",
+      });
+      expect(createRes.status).toBe(303);
+
+      // HEAD does not consume the one-time secret URL banner
+      const headRes = await first.admin.handle(request(HTTPS_ORIGIN, "/admin", { method: "HEAD", headers: { Cookie: s1.cookie } }));
+      expect(headRes.status).toBe(200);
+
+      // First GET displays the one-time path & subdomain secret URLs; second GET never displays the secret again
+      const dashOnce = await (await first.admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s1.cookie } }))).text();
+      expect(dashOnce).toContain("Marketing &lt;Team&gt;");
+      const matchUrl = /https:\/\/hub\.example\/mcp\/xhs\/s\/([A-Za-z0-9_-]{24,})/.exec(dashOnce);
+      expect(matchUrl).toBeTruthy();
+      const dynamicSecret = matchUrl![1]!;
+      expect(dashOnce).toContain(`https://xhs.hub.example/mcp/s/${dynamicSecret}`);
+
+      const dashAgain = await (await first.admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s1.cookie } }))).text();
+      expect(dashAgain).not.toContain(dynamicSecret);
+
+      // SQLite never stores the plaintext secret token
+      first.admin.close();
+      const rawDbBytes = Buffer.from(await Bun.file(dbPath).arrayBuffer());
+      expect(rawDbBytes.includes(dynamicSecret)).toBe(false);
+      expect(rawDbBytes.includes(staticToken)).toBe(false);
+
+      // Reopen from SQLite: dynamic token still verifies, respects enabled switch, and revokes cleanly
+      const second = makeFixture({ dbPath });
+      expect(second.admin.verifyTeamToken("xhs", dynamicSecret, "https://hub.example/mcp/xhs")).toMatchObject({
+        clientId: "team:Marketing <Team>",
+        scopes: ["mcp:read", "mcp:write"],
+      });
+      const s2 = await session(second.admin);
+      await second.admin.handle(
+        request(HTTPS_ORIGIN, "/admin/toggle", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s2.cookie },
+          body: form({ csrf: s2.csrf, slug: "xhs", switch: "enabled", value: "off" }),
+        }),
+      );
+      expect(second.admin.verifyTeamToken("xhs", dynamicSecret, "https://hub.example/mcp/xhs")).toBeNull();
+
+      await second.admin.handle(
+        request(HTTPS_ORIGIN, "/admin/toggle", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s2.cookie },
+          body: form({ csrf: s2.csrf, slug: "xhs", switch: "enabled", value: "on" }),
+        }),
+      );
+      expect(second.admin.verifyTeamToken("xhs", dynamicSecret, "https://hub.example/mcp/xhs")).not.toBeNull();
+
+      const dynId = second.admin.listTeamEndpoints().find((e) => e.slug === "xhs")?.id;
+      expect(dynId).toBeTruthy();
+      const rev = await second.admin.handle(
+        request(HTTPS_ORIGIN, "/admin/team-revoke", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s2.cookie },
+          body: form({ csrf: s2.csrf, id: dynId! }),
+        }),
+      );
+      expect(rev.status).toBe(303);
+      expect(second.admin.verifyTeamToken("xhs", dynamicSecret, "https://hub.example/mcp/xhs")).toBeNull();
+      second.admin.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

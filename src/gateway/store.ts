@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { GrantSummary, Principal, Target } from "../shared/types";
+import type { GrantSummary, OAuthGrantType, Principal, Target } from "../shared/types";
 
 const CODE_MS = 5 * 60_000;
 const ACCESS_SECONDS = 3600;
@@ -19,6 +19,9 @@ export interface OAuthClient {
   clientId: string;
   name: string;
   redirectUris: string[];
+  allowedRedirectHosts?: string[];
+  grantTypes?: OAuthGrantType[];
+  allowNoPkce?: boolean;
   authMethod: "none" | "client_secret_basic" | "client_secret_post" | "static_secret";
   secretHash: string | null;
   allowRefresh: boolean;
@@ -107,18 +110,49 @@ export class OAuthStore {
     if (next) insert.run(digest(next), grantId, "refresh", scope, now + REFRESH_MS);
     this.db.query("DELETE FROM oauth_tokens WHERE expiresAt<=?").run(now);
     this.db.query("DELETE FROM oauth_grants WHERE expiresAt<=?").run(now);
-    return { access_token: access, refresh_token: next, token_type: "Bearer", expires_in: ACCESS_SECONDS, scope };
+    return {
+      access_token: access,
+      ...(next ? { refresh_token: next } : {}),
+      token_type: "Bearer",
+      expires_in: ACCESS_SECONDS,
+      scope,
+    };
   }
 
-  exchange(binding: Binding, code: string, redirectUri: string, verifier: string, refresh: boolean) {
+  issueClientCredentials(issuer: string, clientId: string, resource: string, scope: string) {
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const id = randomToken();
+      this.db.query("INSERT INTO oauth_grants VALUES (?, ?, ?, ?, ?, ?)").run(
+        id, issuer, clientId, resource, scope, now + ACCESS_SECONDS * 1000,
+      );
+      return this.mint(id, scope, false, now);
+    }).immediate();
+  }
+
+  exchange(
+    binding: Binding,
+    code: string,
+    redirectUri: string,
+    verifier: string | null,
+    allowNoPkce: boolean,
+    refresh: boolean,
+  ) {
     return this.db.transaction(() => {
       const now = Date.now();
       const hash = digest(code);
       const auth = this.db.query<Authorization, [string, string, string, number]>(
         "SELECT * FROM oauth_codes WHERE hash=? AND issuer=? AND clientId=? AND expiresAt>?",
       ).get(hash, binding.issuer, binding.clientId, now);
-      if (!auth || auth.redirectUri !== redirectUri || !binding.matchesResource(auth.resource) ||
-          !matchesDigest(verifier, auth.challenge)) return null;
+      if (!auth || auth.redirectUri !== redirectUri || !binding.matchesResource(auth.resource)) {
+        return null;
+      }
+      if (auth.challenge) {
+        if (verifier === null) return "missing_verifier" as const;
+        if (!matchesDigest(verifier, auth.challenge)) return null;
+      } else {
+        if (!allowNoPkce || verifier !== null) return null;
+      }
 
       // Consume only after validating all bindings. A failed mint rolls back the deletion too.
       this.db.query("DELETE FROM oauth_codes WHERE hash=?").run(hash);

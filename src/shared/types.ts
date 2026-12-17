@@ -55,6 +55,35 @@ export interface GrantSummary {
   scopes: string[];
 }
 
+export type OAuthGrantType = "authorization_code" | "refresh_token" | "client_credentials";
+
+export interface StaticClientConfig {
+  clientId: string;
+  clientSecret?: string;
+  clientName?: string;
+  redirectUris?: string[];
+  allowedRedirectHosts?: string[];
+  grantTypes?: OAuthGrantType[];
+  allowNoPkce?: boolean;
+  scopes?: string[];
+}
+
+export interface TeamEndpointConfig {
+  slug: string;
+  token: string;
+  label?: string;
+  scopes?: string[];
+}
+
+export interface TeamEndpointSummary {
+  id: string;
+  slug: string;
+  label: string;
+  scopes: string[];
+  source: "admin" | "static";
+  createdAt?: number;
+}
+
 export interface GatewayOptions {
   publicOrigin: string;
   adminPassword: string;
@@ -63,5 +92,6 @@ export interface GatewayOptions {
   bridgeUrl?: string;
   bridgeToken?: string;
   allowedOrigins?: string[];
-  staticClients?: { clientId: string; clientSecret?: string; redirectUris: string[] }[];
+  staticClients?: StaticClientConfig[];
+  teamEndpoints?: TeamEndpointConfig[];
 }

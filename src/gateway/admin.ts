@@ -2,11 +2,12 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { GatewayOptions, GrantSummary, Policy } from "../shared/types";
+import type { GatewayOptions, GrantSummary, Policy, Principal, TeamEndpointSummary } from "../shared/types";
 import {
   renderDashboard,
   renderLoginPage,
   type BundleRow,
+  type CreatedTeamEndpoint,
   type DashboardData,
   type ServerRow,
   type StatusInfo,
@@ -19,6 +20,8 @@ export interface AdminOAuth {
 
 export interface Admin extends Policy {
   handle(req: Request): Promise<Response>;
+  verifyTeamToken(slug: string, rawToken: string, resource: string): Principal | null;
+  listTeamEndpoints(): TeamEndpointSummary[];
   close(): void;
 }
 
@@ -42,6 +45,7 @@ const HTML_HEADERS: Record<string, string> = {
 interface Session {
   expiresAt: number;
   csrf: string;
+  createdEndpoint?: CreatedTeamEndpoint;
 }
 
 interface SwitchRow {
@@ -56,6 +60,29 @@ interface StatusRow {
   at: number;
   method: string;
 }
+
+interface TeamEndpointRow {
+  id: string;
+  slug: string;
+  label: string;
+  tokenHash: string;
+  scopes: string;
+  createdAt: number;
+}
+
+interface TeamEndpointRecord {
+  id: string;
+  slug: string;
+  label: string;
+  tokenHash: string;
+  tokenDigest: Buffer;
+  scopes: string[];
+  source: "admin" | "static";
+  createdAt?: number;
+}
+
+const TEAM_TOKEN_PATTERN = /^[A-Za-z0-9_-]{24,256}$/;
+const TEAM_SCOPES = ["mcp:read", "mcp:write"];
 
 const token = () => randomBytes(32).toString("base64url");
 const hash = (value: string) => createHash("sha256").update(value, "utf8").digest("base64url");
@@ -157,6 +184,33 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
   const csrfCookie = `${prefix}hub-admin-csrf`;
   const passwordDigest = digestBuffer(options.adminPassword);
 
+  const staticEndpoints: TeamEndpointRecord[] = [];
+  const seenStaticHashes = new Set<string>();
+  for (const [idx, item] of (options.teamEndpoints ?? []).entries()) {
+    if (!SLUG.test(item.slug) || !TEAM_TOKEN_PATTERN.test(item.token)) {
+      throw new Error("Invalid static team endpoint");
+    }
+    const rawScopes = item.scopes ? [...new Set(item.scopes)] : ["mcp:read"];
+    if (!rawScopes.length || rawScopes.some((s) => !TEAM_SCOPES.includes(s))) {
+      throw new Error("Invalid static team endpoint scopes");
+    }
+    const normalizedScopes = rawScopes.includes("mcp:read") ? rawScopes : ["mcp:read", ...rawScopes];
+    const label = item.label?.trim() || "Gemini Team";
+    if (label.length > 64) throw new Error("Invalid static team endpoint label");
+    const tokenHash = hash(item.token);
+    if (seenStaticHashes.has(tokenHash)) throw new Error("Duplicate static team endpoint token");
+    seenStaticHashes.add(tokenHash);
+    staticEndpoints.push({
+      id: `static-${idx + 1}`,
+      slug: item.slug,
+      label,
+      tokenHash,
+      tokenDigest: Buffer.from(tokenHash, "utf8"),
+      scopes: normalizedScopes,
+      source: "static",
+    });
+  }
+
   if (options.dbPath !== ":memory:") mkdirSync(dirname(options.dbPath), { recursive: true });
   const db = new Database(options.dbPath, { create: true, strict: true });
   db.exec(`
@@ -172,6 +226,14 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
       id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, status INTEGER NOT NULL,
       at INTEGER NOT NULL, method TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS hub_team_endpoints (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL,
+      label TEXT NOT NULL,
+      tokenHash TEXT NOT NULL UNIQUE,
+      scopes TEXT NOT NULL,
+      createdAt INTEGER NOT NULL
+    );
   `);
 
   const switches = new Map<string, boolean>();
@@ -181,6 +243,21 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
   const statuses = new Map<string, StatusInfo>();
   for (const row of db.query<StatusRow, []>("SELECT slug, status, at, method FROM hub_admin_status").all()) {
     statuses.set(row.slug, { status: row.status, at: row.at, method: row.method });
+  }
+  const dynamicEndpoints = new Map<string, TeamEndpointRecord>();
+  for (const row of db.query<TeamEndpointRow, []>(
+    "SELECT id, slug, label, tokenHash, scopes, createdAt FROM hub_team_endpoints ORDER BY createdAt DESC",
+  ).all()) {
+    dynamicEndpoints.set(row.id, {
+      id: row.id,
+      slug: row.slug,
+      label: row.label,
+      tokenHash: row.tokenHash,
+      tokenDigest: Buffer.from(row.tokenHash, "utf8"),
+      scopes: row.scopes.split(" ").filter(Boolean),
+      source: "admin",
+      createdAt: row.createdAt,
+    });
   }
   const countRow = db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM hub_admin_audit").get();
   let auditRows = countRow?.n ?? 0;
@@ -311,6 +388,48 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     );
   }
 
+  function listTeamEndpoints(): TeamEndpointSummary[] {
+    const items: TeamEndpointSummary[] = [];
+    for (const ep of staticEndpoints) {
+      items.push({ id: ep.id, slug: ep.slug, label: ep.label, scopes: [...ep.scopes], source: "static" });
+    }
+    for (const ep of dynamicEndpoints.values()) {
+      items.push({
+        id: ep.id,
+        slug: ep.slug,
+        label: ep.label,
+        scopes: [...ep.scopes],
+        source: "admin",
+        createdAt: ep.createdAt,
+      });
+    }
+    return items;
+  }
+
+  function verifyTeamToken(slug: string, rawToken: string, resource: string): Principal | null {
+    if (closed || !SLUG.test(slug) || !TEAM_TOKEN_PATTERN.test(rawToken)) return null;
+    if (!isEnabled(slug)) return null;
+    const candidate = Buffer.from(hash(rawToken), "utf8");
+    let matched: TeamEndpointRecord | undefined;
+    for (const ep of staticEndpoints) {
+      if (ep.slug === slug && ep.tokenDigest.byteLength === candidate.byteLength && timingSafeEqual(ep.tokenDigest, candidate)) {
+        matched = ep;
+      }
+    }
+    for (const ep of dynamicEndpoints.values()) {
+      if (ep.slug === slug && ep.tokenDigest.byteLength === candidate.byteLength && timingSafeEqual(ep.tokenDigest, candidate)) {
+        matched = ep;
+      }
+    }
+    if (!matched) return null;
+    return {
+      grantId: `team:${matched.id}`,
+      clientId: `team:${matched.label}`,
+      resource,
+      scopes: [...matched.scopes],
+    };
+  }
+
   function dashboard(req: Request): Response {
     const session = sessionOf(req);
     if (!session) return loginPage(req);
@@ -350,11 +469,15 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     } catch {
       grants = [];
     }
+    const createdTeamEndpoint = req.method.toUpperCase() === "HEAD" ? undefined : session.createdEndpoint;
+    if (req.method.toUpperCase() !== "HEAD") session.createdEndpoint = undefined;
     const data: DashboardData = {
       csrf: session.csrf,
       servers,
       bundles,
       grants,
+      teamEndpoints: listTeamEndpoints(),
+      createdTeamEndpoint,
     };
     return html(200, renderDashboard(data));
   }
@@ -442,6 +565,62 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     return redirect("/admin");
   }
 
+  function createTeamEndpoint(session: Session, form: URLSearchParams): Response {
+    if ([...form.keys()].some((key) => !["csrf", "slug", "label", "access"].includes(key))) {
+      return plain(400, "无效的操作表单");
+    }
+    if (!safeEqual(form.get("csrf") ?? "", session.csrf)) return plain(403, "CSRF 校验失败");
+    const slug = form.get("slug") ?? "";
+    if (!SLUG.test(slug)) return plain(400, "无效的端点标识");
+    const found = findConfig(slug);
+    if (!found) return plain(404, "未知的服务或组合包");
+    if (found.config.enabled === false) return plain(409, "配置中已禁用，不能创建入口");
+    const rawLabel = (form.get("label") ?? "").trim();
+    if (rawLabel.length > 64 || /[\x00-\x1f\x7f]/.test(rawLabel)) return plain(400, "无效的备注名称");
+    const label = rawLabel || "Gemini Team";
+    const access = form.get("access") ?? "read";
+    if (access !== "read" && access !== "write") return plain(400, "无效的权限范围");
+    const scopes = access === "write" ? ["mcp:read", "mcp:write"] : ["mcp:read"];
+
+    const id = randomBytes(12).toString("base64url");
+    const rawSecret = randomBytes(24).toString("base64url");
+    const tokenHash = hash(rawSecret);
+    const createdAt = Date.now();
+    db.query("INSERT INTO hub_team_endpoints (id, slug, label, tokenHash, scopes, createdAt) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, slug, label, tokenHash, scopes.join(" "), createdAt);
+    dynamicEndpoints.set(id, {
+      id,
+      slug,
+      label,
+      tokenHash,
+      tokenDigest: Buffer.from(tokenHash, "utf8"),
+      scopes,
+      source: "admin",
+      createdAt,
+    });
+    session.createdEndpoint = {
+      slug,
+      label,
+      scopes,
+      pathUrl: `${base.origin}/mcp/${slug}/s/${rawSecret}`,
+      subdomainUrl: `${base.protocol}//${slug}.${base.host}/mcp/s/${rawSecret}`,
+    };
+    return redirect("/admin");
+  }
+
+  function revokeTeamEndpoint(session: Session, form: URLSearchParams): Response {
+    if ([...form.keys()].some((key) => key !== "csrf" && key !== "id")) {
+      return plain(400, "无效的操作表单");
+    }
+    if (!safeEqual(form.get("csrf") ?? "", session.csrf)) return plain(403, "CSRF 校验失败");
+    const id = form.get("id") ?? "";
+    if (!id || id.length > 256) return plain(400, "无效的入口 ID");
+    if (!dynamicEndpoints.has(id)) return plain(404, "入口不存在或不可删除");
+    db.query("DELETE FROM hub_team_endpoints WHERE id=?").run(id);
+    dynamicEndpoints.delete(id);
+    return redirect("/admin");
+  }
+
   async function handle(req: Request): Promise<Response> {
     if (closed) return plain(503, "管理后台不可用");
     let url: URL;
@@ -463,12 +642,20 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
 
     if (path === "/admin/login") return handleLogin(req);
     if (path === "/admin/logout") return handleLogout(req);
-    if (path === "/admin/toggle" || path === "/admin/revoke") {
+    if (
+      path === "/admin/toggle" ||
+      path === "/admin/revoke" ||
+      path === "/admin/team-create" ||
+      path === "/admin/team-revoke"
+    ) {
       const session = sessionOf(req);
       if (!session) return plain(401, "未登录");
       const form = await readForm(req);
       if (form instanceof Response) return form;
-      return path === "/admin/toggle" ? toggleSwitch(session, form) : revokeGrant(session, form);
+      if (path === "/admin/toggle") return toggleSwitch(session, form);
+      if (path === "/admin/revoke") return revokeGrant(session, form);
+      if (path === "/admin/team-create") return createTeamEndpoint(session, form);
+      return revokeTeamEndpoint(session, form);
     }
     return plain(404, "Not Found");
   }
@@ -480,5 +667,5 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     db.close();
   }
 
-  return { handle, isEnabled, canWrite, allowsTool, record, close };
+  return { handle, isEnabled, canWrite, allowsTool, record, verifyTeamToken, listTeamEndpoints, close };
 }

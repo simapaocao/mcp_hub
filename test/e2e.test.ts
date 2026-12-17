@@ -1001,4 +1001,203 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
     });
     expect(afterRevoke.status).toBe(401);
   }, 30_000);
+
+  test("supports Gemini Team secret-path unauthenticated endpoints, OAuth 2.0 client_credentials & non-PKCE scoped routes, and Accept header normalization", async () => {
+    const h = createE2EHarness();
+
+    // 1. Log into /admin and dynamically mint a Team secret-path endpoint for "workspace" bundle (write scope)
+    const loginPage = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`);
+    const csrfCookie = assertHostSecureCookie(loginPage, "__Host-hub-admin-csrf", "Strict");
+    const loginCsrf = /name="csrf" value="([^"]+)"/.exec(await loginPage.text())![1]!;
+    const loginRes = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin/login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: csrfCookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf: loginCsrf, password: ADMIN_PASSWORD }),
+    });
+    const sessionCookie = assertHostSecureCookie(loginRes, "__Host-hub-admin", "Strict");
+
+    async function readDash() {
+      const res = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`, { headers: { cookie: sessionCookie } });
+      const html = await res.text();
+      return { html, csrf: /name="csrf" value="([^"]+)"/.exec(html)![1]! };
+    }
+
+    let dash = await readDash();
+    const createTeamRes = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin/team-create`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: sessionCookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf: dash.csrf, slug: "workspace", label: "Gemini Team Prod", access: "write" }),
+    });
+    expect(createTeamRes.status).toBe(303);
+
+    dash = await readDash();
+    const pathSecretMatch = /https:\/\/hub\.example\/mcp\/workspace\/s\/([A-Za-z0-9_-]{24,})/.exec(dash.html);
+    expect(pathSecretMatch).toBeTruthy();
+    const secretUrlPath = pathSecretMatch![0];
+    const secretToken = pathSecretMatch![1]!;
+    const secretUrlSub = `https://workspace.hub.example/mcp/s/${secretToken}`;
+    expect(dash.html).toContain(secretUrlSub);
+
+    // Refreshing /admin never exposes the raw token again
+    dash = await readDash();
+    expect(dash.html).not.toContain(secretToken);
+
+    // Standard /mcp/workspace still enforces 401 OAuth; metadata and wrong/cross-slug secret paths return 404
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/workspace`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "g", version: "1" } } }),
+    })).status).toBe(401);
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp/workspace/s/${secretToken}`)).status).toBe(404);
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper/s/${secretToken}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    })).status).toBe(404);
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/workspace/s/${"z".repeat(32)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    })).status).toBe(404);
+
+    // 2. Connect official MCP SDK Client WITHOUT any OAuth / Authorization header over BOTH path & subdomain secret URLs
+    for (const unauthUrl of [secretUrlPath, secretUrlSub]) {
+      const transport = new StreamableHTTPClientTransport(new URL(unauthUrl), { fetch: h.gatewayFetch });
+      const teamClient = new Client({ name: "gemini-team-noauth", version: "1.0.0" });
+      await teamClient.connect(transport);
+      expect((await teamClient.listTools()).tools.map((t) => t.name)).toEqual([
+        "paper_echo",
+        "cloud_search",
+        "legacy_lookup",
+      ]);
+      const res = await teamClient.callTool({ name: "paper_echo", arguments: { value: "team-secret-ok" } });
+      expect(JSON.parse((res.content as Array<{ text: string }>)[0]!.text).value).toBe("team-secret-ok");
+
+      // Write tool is still blocked with 403 until /admin write switches are turned on!
+      let writeErr: unknown;
+      try {
+        await teamClient.callTool({ name: "cloud_publish", arguments: { title: "nope" } });
+      } catch (e) {
+        writeErr = e;
+      }
+      expect(writeErr).toBeInstanceOf(StreamableHTTPError);
+      expect((writeErr as StreamableHTTPError).code).toBe(403);
+      await transport.terminateSession();
+      await transport.close();
+    }
+
+    // Revoking the Team secret endpoint in /admin immediately turns it into 404
+    const teamEpId = /action="\/admin\/team-revoke"[\s\S]*?name="id" value="([^"]+)"/.exec(dash.html)?.[1];
+    expect(teamEpId).toBeTruthy();
+    const revokeTeamRes = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin/team-revoke`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: sessionCookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf: dash.csrf, id: teamEpId! }),
+    });
+    expect(revokeTeamRes.status).toBe(303);
+    expect((await h.gatewayFetch(secretUrlPath, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "g", version: "1" } } }),
+    })).status).toBe(404);
+
+    // 3. Gemini Team OAuth 2.0 Mode on single-domain scoped route (/mcp/paper/oauth/*) without PKCE or resource + Accept: application/json normalization
+    const basicStatic = `Basic ${Buffer.from("gemini-static-client:gemini-static-secret").toString("base64")}`;
+
+    // 3a. client_credentials without resource param on /mcp/paper/oauth/token
+    const ccRes = await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper/oauth/token`, {
+      method: "POST",
+      headers: { authorization: basicStatic, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "client_credentials" }),
+    });
+    expect(ccRes.status).toBe(200);
+    const ccToken = (await ccRes.json() as { access_token: string; refresh_token?: string });
+    expect(ccToken.refresh_token).toBeUndefined();
+
+    // Send POST /mcp/paper with Accept: application/json ONLY (no text/event-stream) -> gateway normalizes Accept instead of 406!
+    const initOnlyJsonAccept = await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ccToken.access_token}`,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "gemini-team-oauth2", version: "1.0" } },
+      }),
+    });
+    expect(initOnlyJsonAccept.status).toBe(200);
+    const paperSid = initOnlyJsonAccept.headers.get("mcp-session-id")!;
+    expect(paperSid).toBeTruthy();
+    await initOnlyJsonAccept.text();
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${ccToken.access_token}`, "mcp-session-id": paperSid },
+    })).status).toBe(200);
+
+    // Token issued via /mcp/paper/oauth/token is strictly rejected on /mcp/workspace (401)
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/workspace`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ccToken.access_token}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "g", version: "1" } } }),
+    })).status).toBe(401);
+
+    // 3b. Non-PKCE authorization_code without resource param on /mcp/paper/oauth/authorize + /mcp/paper/oauth/token
+    const auth2Url = new URL(`${PUBLIC_ORIGIN}/mcp/paper/oauth/authorize`);
+    auth2Url.search = new URLSearchParams({
+      client_id: "gemini-static-client",
+      redirect_uri: GEMINI_REDIRECT_URI,
+      response_type: "code",
+      state: "oauth2-no-pkce",
+    }).toString();
+    const getAuth2 = await h.gatewayFetch(auth2Url.href);
+    expect(getAuth2.status).toBe(200);
+    const oauth2Cookie = assertHostSecureCookie(getAuth2, "__Host-hub-oauth", "Lax");
+    const auth2Html = await getAuth2.text();
+    expect(auth2Html).toContain('action="/mcp/paper/oauth/authorize"');
+    const auth2Csrf = /name="csrf" value="([^"]+)"/.exec(auth2Html)![1]!;
+
+    // Cross-origin POST to /mcp/paper/oauth/authorize is blocked by privatePage check (403)
+    expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: oauth2Cookie, origin: ALLOWED_WEB_ORIGIN },
+      body: new URLSearchParams({ csrf: auth2Csrf, password: ADMIN_PASSWORD, decision: "approve" }),
+    })).status).toBe(403);
+
+    const postAuth2 = await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: oauth2Cookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf: auth2Csrf, password: ADMIN_PASSWORD, decision: "approve" }),
+    });
+    expect(postAuth2.status).toBe(302);
+    const auth2Code = new URL(postAuth2.headers.get("location")!).searchParams.get("code")!;
+
+    const tok2Res = await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/paper/oauth/token`, {
+      method: "POST",
+      headers: { authorization: basicStatic, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: auth2Code,
+        redirect_uri: GEMINI_REDIRECT_URI,
+      }),
+    });
+    expect(tok2Res.status).toBe(200);
+    const tok2 = await tok2Res.json() as { access_token: string; refresh_token: string };
+    expect(tok2.access_token).toBeTruthy();
+    expect(tok2.refresh_token).toBeTruthy();
+
+    const transport2 = new StreamableHTTPClientTransport(new URL(`${PUBLIC_ORIGIN}/mcp/paper`), {
+      fetch: h.gatewayFetch,
+      requestInit: { headers: { authorization: `Bearer ${tok2.access_token}` } },
+    });
+    const client2 = new Client({ name: "gemini-team-3lo", version: "1.0.0" });
+    await client2.connect(transport2);
+    const echo2 = await client2.callTool({ name: "echo", arguments: { value: "oauth2-3lo-ok" } });
+    expect(JSON.parse((echo2.content as Array<{ text: string }>)[0]!.text).value).toBe("oauth2-3lo-ok");
+    await transport2.terminateSession();
+    await transport2.close();
+  }, 30_000);
 });

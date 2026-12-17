@@ -280,3 +280,134 @@ test("SQLite persists codes, clients and grants without storing plaintext creden
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("supports Gemini Team OAuth 2.0 client_credentials, allowedRedirectHosts, scoped routes and optional confidential non-PKCE without downgrade", async () => {
+  for (const badClient of [
+    { clientId: "bad1", redirectUris: [callback], grantTypes: ["authorization_code" as const, "client_credentials" as const] },
+    { clientId: "bad2", redirectUris: [callback], allowNoPkce: true },
+    { clientId: "bad3", clientSecret: "sec", redirectUris: [] },
+    { clientId: "bad4", clientSecret: "sec", allowedRedirectHosts: ["https://business.gemini.google"] },
+    { clientId: "bad5", clientSecret: "sec", allowedRedirectHosts: ["business.gemini.google:8443"] },
+  ]) {
+    expect(() => createOAuth({ ...options, staticClients: [badClient] })).toThrow();
+  }
+
+  oauth.close();
+  oauth = createOAuth({
+    ...options,
+    staticClients: [
+      ...options.staticClients!,
+      {
+        clientId: "team-confidential",
+        clientSecret: "team-secret-value",
+        clientName: "Gemini Team",
+        allowedRedirectHosts: ["business.gemini.google", "vertexaisearch.cloud.google.com"],
+        grantTypes: ["authorization_code", "refresh_token", "client_credentials"],
+        allowNoPkce: true,
+        scopes: ["mcp:read", "mcp:write"],
+      },
+      {
+        clientId: "strict-confidential",
+        clientSecret: "strict-secret-value",
+        redirectUris: [callback],
+        allowNoPkce: false,
+      },
+    ],
+  });
+
+  // DCR must never permit self-registering client_credentials
+  expect((await register({ grant_types: ["authorization_code", "client_credentials"] })).status).toBe(400);
+
+  // Scoped metadata advertises /mcp/paper/oauth/* while root metadata stays at /oauth/*
+  const scopedMeta = await (await send("/mcp/paper/.well-known/oauth-authorization-server", {}, paper)).json() as Record<string, unknown>;
+  expect(scopedMeta).toMatchObject({
+    issuer,
+    authorization_endpoint: `${issuer}/mcp/paper/oauth/authorize`,
+    token_endpoint: `${issuer}/mcp/paper/oauth/token`,
+  });
+
+  // 1. client_credentials works via Basic or Post on scoped /mcp/paper/oauth/token without resource param and omits refresh_token
+  const teamBasic = { authorization: `Basic ${btoa("team-confidential:team-secret-value")}` };
+  expect((await post("/oauth/token", { grant_type: "client_credentials", client_id: "public", resource: paper.resource })).status).toBe(400);
+  expect((await post("/oauth/token", { grant_type: "client_credentials" }, teamBasic)).status).toBe(400); // root requires resource
+
+  const ccRes = await post("/mcp/paper/oauth/token", { grant_type: "client_credentials", scope: "mcp:read" }, teamBasic, paper);
+  expect(ccRes.status).toBe(200);
+  const ccJson = await ccRes.json() as Record<string, unknown>;
+  expect(ccJson.refresh_token).toBeUndefined();
+  expect(ccJson.scope).toBe("mcp:read");
+  expect(verify(String(ccJson.access_token), paper)).toMatchObject({ clientId: "team-confidential", scopes: ["mcp:read"] });
+  expect(verify(String(ccJson.access_token), pack)).toBeNull();
+
+  // 2. allowedRedirectHosts accepts dynamic HTTPS paths on exact host, rejects HTTP or spoofed subdomains
+  const teamCb = "https://business.gemini.google/cid/org-99/oauth/callback";
+  for (const rejectedCb of [
+    "http://business.gemini.google/cid/org-99/oauth/callback",
+    "https://evil.business.gemini.google/oauth/callback",
+    "https://business.gemini.google.evil.test/oauth/callback",
+  ]) {
+    const qs = new URLSearchParams({ client_id: "team-confidential", redirect_uri: rejectedCb, response_type: "code" });
+    expect((await send(`/mcp/paper/oauth/authorize?${qs}`, {}, paper)).status).toBe(400);
+  }
+
+  // Public, DCR confidential, and allowNoPkce=false static clients still strictly require PKCE S256
+  for (const cid of ["public", "strict-confidential"]) {
+    const qs = new URLSearchParams({ client_id: cid, redirect_uri: callback, response_type: "code" });
+    expect((await send(`/mcp/paper/oauth/authorize?${qs}`, {}, paper)).status).toBe(400);
+  }
+
+  // 3. Confidential non-PKCE authorization_code on scoped /mcp/paper/oauth/* without resource param
+  const noPkceQs = new URLSearchParams({
+    client_id: "team-confidential",
+    redirect_uri: teamCb,
+    response_type: "code",
+    state: "team-st",
+  });
+  const consentGet = await send(`/mcp/paper/oauth/authorize?${noPkceQs}`, {}, paper);
+  expect(consentGet.status).toBe(200);
+  const consentCookie = consentGet.headers.get("set-cookie")!.split(";")[0]!;
+  const consentHtml = await consentGet.text();
+  expect(consentHtml).toContain('action="/mcp/paper/oauth/authorize"');
+  const consentCsrf = /name="csrf" value="([\w-]+)"/.exec(consentHtml)![1]!;
+
+  // Posting consent to root /oauth/authorize instead of /mcp/paper/oauth/authorize is rejected (actionPath binding)
+  expect((await post("/oauth/authorize", { csrf: consentCsrf, password }, { cookie: consentCookie, origin: issuer })).status).toBe(403);
+
+  const consentPost = await post("/mcp/paper/oauth/authorize", { csrf: consentCsrf, password }, { cookie: consentCookie, origin: issuer }, paper);
+  expect(consentPost.status).toBe(302);
+  const noPkceCode = new URL(consentPost.headers.get("location")!).searchParams.get("code")!;
+
+  const noPkceTok = await tokens(await post(
+    "/mcp/paper/oauth/token",
+    { grant_type: "authorization_code", code: noPkceCode, redirect_uri: teamCb },
+    teamBasic,
+    paper,
+  ));
+  expect(verify(noPkceTok.access_token, paper)).toMatchObject({ clientId: "team-confidential", scopes: ["mcp:read"] });
+  expect(verify(noPkceTok.access_token, pack)).toBeNull();
+
+  // 4. Anti-downgrade: if team-confidential DOES send code_challenge, omitting or forging code_verifier fails without spending the code
+  const pkceQs = new URLSearchParams({
+    client_id: "team-confidential",
+    redirect_uri: teamCb,
+    response_type: "code",
+    code_challenge_method: "S256",
+    code_challenge: challenge,
+  });
+  const pkceGet = await send(`/mcp/paper/oauth/authorize?${pkceQs}`, {}, paper);
+  const pkceCookie = pkceGet.headers.get("set-cookie")!.split(";")[0]!;
+  const pkceCsrf = /name="csrf" value="([\w-]+)"/.exec(await pkceGet.text())![1]!;
+  const pkceApprove = await post("/mcp/paper/oauth/authorize", { csrf: pkceCsrf, password }, { cookie: pkceCookie, origin: issuer }, paper);
+  const pkceCode = new URL(pkceApprove.headers.get("location")!).searchParams.get("code")!;
+
+  // Missing verifier -> 400 invalid_request, wrong verifier -> 400 invalid_grant, then real verifier succeeds!
+  expect((await post("/mcp/paper/oauth/token", { grant_type: "authorization_code", code: pkceCode, redirect_uri: teamCb }, teamBasic, paper)).status).toBe(400);
+  expect((await post("/mcp/paper/oauth/token", { grant_type: "authorization_code", code: pkceCode, redirect_uri: teamCb, code_verifier: "x".repeat(64) }, teamBasic, paper)).status).toBe(400);
+  const pkceTok = await tokens(await post(
+    "/mcp/paper/oauth/token",
+    { grant_type: "authorization_code", code: pkceCode, redirect_uri: teamCb, code_verifier: verifier },
+    teamBasic,
+    paper,
+  ));
+  expect(verify(pkceTok.access_token, paper)?.clientId).toBe("team-confidential");
+});

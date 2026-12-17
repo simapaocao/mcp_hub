@@ -4,11 +4,13 @@ import {
   CircleCheck,
   CircleHelp,
   KeyRound,
+  Link2,
   Lock,
   LogIn,
   LogOut,
   Package,
   Pencil,
+  Plus,
   Power,
   PowerOff,
   Server,
@@ -16,7 +18,7 @@ import {
   Trash2,
 } from "lucide";
 import type { IconNode } from "lucide";
-import type { GrantSummary } from "../shared/types";
+import type { GrantSummary, TeamEndpointSummary } from "../shared/types";
 
 export interface StatusInfo {
   status: number;
@@ -54,11 +56,21 @@ export interface BundleRow {
   status?: StatusInfo;
 }
 
+export interface CreatedTeamEndpoint {
+  slug: string;
+  label: string;
+  scopes: string[];
+  pathUrl: string;
+  subdomainUrl: string;
+}
+
 export interface DashboardData {
   csrf: string;
   servers: ServerRow[];
   bundles: BundleRow[];
   grants: GrantSummary[];
+  teamEndpoints?: TeamEndpointSummary[];
+  createdTeamEndpoint?: CreatedTeamEndpoint;
   notice?: string;
 }
 
@@ -120,13 +132,16 @@ th { font-size: 12px; font-weight: 600; color: #6b7280; white-space: nowrap; bac
 .inc:last-child { margin-bottom: 0; }
 .tag { display: inline-flex; align-items: center; font-size: 12px; padding: 1px 6px; border: 1px solid #e5e7eb; border-radius: 4px; background: #f9fafb; white-space: nowrap; }
 .tag.write { border-color: #fde68a; background: #fffbeb; color: #92400e; }
-button { font: inherit; }
+button, select, input { font: inherit; }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; color: #111827; cursor: pointer; }
 .btn:hover { background: #f9fafb; }
 .btn.icon { padding: 5px; }
 .btn.danger { color: #b91c1c; border-color: #fecaca; }
 .btn.danger:hover { background: #fef2f2; }
-.switch { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; border: 1px solid #d1d5db; background: #f3f4f6; color: #374151; cursor: pointer; font-size: 12px; white-space: nowrap; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.toolbar input[type=text], .toolbar select { padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; }
+.secret-url { display: block; margin-top: 4px; padding: 6px 8px; border: 1px solid #a7f3d0; border-radius: 4px; background: #fff; color: #111827; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; user-select: all; }
+.switch { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; border: 1px solid #d1d5db; border-radius: 999px; background: #f3f4f6; color: #374151; cursor: pointer; font-size: 12px; white-space: nowrap; }
 .switch.on { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
 .switch.write.on { background: #fffbeb; border-color: #fde68a; color: #92400e; }
 .switch:disabled { opacity: .55; cursor: not-allowed; }
@@ -324,8 +339,74 @@ function grantsSection(data: DashboardData): string {
 </table></div>`;
 }
 
+function teamEndpointsSection(data: DashboardData): string {
+  const endpoints = data.teamEndpoints ?? [];
+  const targets = [
+    ...data.servers.filter((s) => s.configEnabled).map((s) => ({ slug: s.slug, label: `${s.label} (${s.slug})` })),
+    ...data.bundles.filter((b) => b.configEnabled).map((b) => ({ slug: b.slug, label: `${b.label} (${b.slug} · 组合包)` })),
+  ];
+  const optionsHtml = targets
+    .map((t) => `<option value="${escapeHtml(t.slug)}">${escapeHtml(t.label)}</option>`)
+    .join("");
+  const createForm = targets.length
+    ? `<form class="toolbar" method="post" action="/admin/team-create" autocomplete="off">
+<input type="hidden" name="csrf" value="${escapeHtml(data.csrf)}">
+<select name="slug" aria-label="目标端点" required>${optionsHtml}</select>
+<input type="text" name="label" maxlength="64" placeholder="备注名称（默认 Gemini Team）" aria-label="备注名称">
+<select name="access" aria-label="权限范围">
+<option value="read">只读 (mcp:read)</option>
+<option value="write">读写 (mcp:read + mcp:write)</option>
+</select>
+<button class="btn" type="submit">${icon(Plus, 14)}<span>生成免鉴权入口</span></button>
+</form>`
+    : "";
+  const rows = endpoints.length
+    ? endpoints
+        .map((ep) => {
+          const scopes = ep.scopes
+            .map((s) => `<span class="tag${s === "mcp:write" ? " write" : ""}">${escapeHtml(s)}</span>`)
+            .join(" ");
+          const sourceLabel = ep.source === "static" ? "静态配置" : `后台创建 · ${ep.createdAt ? formatTime(ep.createdAt) : "—"}`;
+          const action = ep.source === "static"
+            ? `<span class="muted small">由环境变量管理</span>`
+            : `<form class="inline" method="post" action="/admin/team-revoke">
+<input type="hidden" name="csrf" value="${escapeHtml(data.csrf)}">
+<input type="hidden" name="id" value="${escapeHtml(ep.id)}">
+<button class="btn icon danger" type="submit" title="吊销入口" aria-label="吊销入口">${icon(Trash2, 16)}</button>
+</form>`;
+          return `<tr>
+<td class="slug">${escapeHtml(ep.slug)}</td>
+<td>${escapeHtml(ep.label)}</td>
+<td><div class="tools">${scopes}</div></td>
+<td class="muted small">${escapeHtml(sourceLabel)}</td>
+<td>${action}</td>
+</tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5" class="empty">暂无免鉴权密钥入口</td></tr>`;
+
+  return `<h2>${icon(Link2, 16)}<span>Team 免鉴权入口</span><span class="count">${endpoints.length}</span></h2>
+${createForm}
+<div class="table-wrap"><table>
+<thead><tr><th>端点</th><th>备注</th><th>权限范围</th><th>来源</th><th>操作</th></tr></thead>
+<tbody>${rows}</tbody>
+</table></div>`;
+}
+
+function createdEndpointBanner(created?: CreatedTeamEndpoint): string {
+  if (!created) return "";
+  return `<div class="notice" role="status">
+<div><strong>已生成 Team 免鉴权入口（${escapeHtml(created.label)} · ${escapeHtml(created.slug)}）</strong> — 请立即复制保存，刷新页面后不再显示完整密钥：</div>
+<div class="small muted">路径模式 URL：</div>
+<code class="secret-url">${escapeHtml(created.pathUrl)}</code>
+<div class="small muted">子域模式 URL：</div>
+<code class="secret-url">${escapeHtml(created.subdomainUrl)}</code>
+</div>`;
+}
+
 export function renderDashboard(data: DashboardData): string {
   const notice = data.notice ? `<div class="notice" role="status">${escapeHtml(data.notice)}</div>` : "";
+  const created = createdEndpointBanner(data.createdTeamEndpoint);
   const logout = `<form class="inline" method="post" action="/admin/logout">
 <input type="hidden" name="csrf" value="${escapeHtml(data.csrf)}">
 <button class="btn icon" type="submit" title="退出登录" aria-label="退出登录">${icon(LogOut, 16)}</button>
@@ -335,8 +416,10 @@ export function renderDashboard(data: DashboardData): string {
     `<div class="wrap">
 <header class="top"><h1>${icon(ShieldCheck, 18)}<span>MCP Hub 管理后台</span></h1>${logout}</header>
 ${notice}
+${created}
 ${serversSection(data)}
 ${bundlesSection(data)}
+${teamEndpointsSection(data)}
 ${grantsSection(data)}
 </div>`,
   );

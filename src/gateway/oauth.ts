@@ -1,10 +1,11 @@
 import { Check, X } from "lucide";
-import type { GatewayOptions, GrantSummary, Principal, Target } from "../shared/types";
+import type { GatewayOptions, GrantSummary, OAuthGrantType, Principal, Target } from "../shared/types";
 import { digest, matchesDigest, OAuthStore, randomToken, type Authorization, type OAuthClient } from "./store";
 
 const SCOPES = ["mcp:read", "mcp:write"];
 const METHODS = ["none", "client_secret_basic", "client_secret_post"];
-const GRANTS = ["authorization_code", "refresh_token"];
+const DCR_GRANTS: OAuthGrantType[] = ["authorization_code", "refresh_token"];
+const ALL_GRANTS: OAuthGrantType[] = ["authorization_code", "refresh_token", "client_credentials"];
 const PROTECTED = "/.well-known/oauth-protected-resource";
 const METADATA = [PROTECTED, "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"];
 const NO_STORE = { "Cache-Control": "no-store", Pragma: "no-cache", "Referrer-Policy": "no-referrer" };
@@ -17,16 +18,16 @@ function error(code: string, status = 400) {
   return json({ error: code }, status);
 }
 
-function metadata(issuer: string) {
+function metadata(issuer: string, endpointBase = issuer) {
   return {
     issuer,
-    authorization_endpoint: `${issuer}/oauth/authorize`,
-    registration_endpoint: `${issuer}/oauth/register`,
-    token_endpoint: `${issuer}/oauth/token`,
-    revocation_endpoint: `${issuer}/oauth/revoke`,
+    authorization_endpoint: `${endpointBase}/oauth/authorize`,
+    registration_endpoint: `${endpointBase}/oauth/register`,
+    token_endpoint: `${endpointBase}/oauth/token`,
+    revocation_endpoint: `${endpointBase}/oauth/revoke`,
     token_endpoint_auth_methods_supported: METHODS,
     revocation_endpoint_auth_methods_supported: METHODS,
-    grant_types_supported: GRANTS,
+    grant_types_supported: ALL_GRANTS,
     response_types_supported: ["code"],
     response_modes_supported: ["query"],
     scopes_supported: SCOPES,
@@ -53,6 +54,31 @@ function validRedirect(raw: unknown): raw is string {
   }
 }
 
+function validRedirectHost(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 253 || /[\s/:?#\\@\x00-\x1f\x7f]/.test(raw)) {
+    return false;
+  }
+  try {
+    const host = raw.toLowerCase();
+    const url = new URL(`https://${host}`);
+    return url.host === host && (host.includes(".") || host === "localhost" || host === "[::1]");
+  } catch {
+    return false;
+  }
+}
+
+function redirectAllowed(app: OAuthClient, raw: unknown): raw is string {
+  if (!validRedirect(raw)) return false;
+  if (app.redirectUris.includes(raw)) return true;
+  if (!app.allowedRedirectHosts?.length) return false;
+  return app.allowedRedirectHosts.includes(new URL(raw).hostname.toLowerCase());
+}
+
+function clientAllowsGrant(app: OAuthClient, grant: OAuthGrantType): boolean {
+  if (!app.grantTypes) return grant === "authorization_code" || (grant === "refresh_token" && app.allowRefresh);
+  return app.grantTypes.includes(grant);
+}
+
 function scopes(raw: string, allowed = SCOPES): string[] | null {
   const result = [...new Set(raw.split(" "))];
   return result.every(s => allowed.includes(s)) ? result : null;
@@ -64,12 +90,50 @@ function hasDuplicates(params: URLSearchParams) {
 
 function staticClients(options: GatewayOptions) {
   const clients = new Map<string, OAuthClient>();
-  for (const { clientId, clientSecret, redirectUris } of options.staticClients ?? []) {
-    if (!clientId?.trim() || clients.has(clientId) || !redirectUris.length || !redirectUris.every(validRedirect) ||
-        (clientSecret !== undefined && !clientSecret?.trim())) throw new Error("Invalid static OAuth client");
+  for (const item of options.staticClients ?? []) {
+    const {
+      clientId,
+      clientSecret,
+      clientName,
+      redirectUris = [],
+      allowedRedirectHosts = [],
+      grantTypes,
+      allowNoPkce,
+      scopes: configuredScopes,
+    } = item;
+    const confidential = clientSecret !== undefined;
+    const grants: OAuthGrantType[] = grantTypes ?? (confidential
+      ? ["authorization_code", "refresh_token", "client_credentials"]
+      : ["authorization_code", "refresh_token"]);
+    const clientScopes = configuredScopes ? [...new Set(configuredScopes)] : SCOPES;
+    const needsRedirect = grants.includes("authorization_code");
+    if (
+      !clientId?.trim() ||
+      clients.has(clientId) ||
+      (confidential && !clientSecret.trim()) ||
+      (clientName !== undefined && (!clientName.trim() || clientName.length > 120)) ||
+      !redirectUris.every(validRedirect) ||
+      !allowedRedirectHosts.every(validRedirectHost) ||
+      (needsRedirect && !redirectUris.length && !allowedRedirectHosts.length) ||
+      !grants.length ||
+      grants.some((g) => !ALL_GRANTS.includes(g)) ||
+      (!confidential && (grants.includes("client_credentials") || allowNoPkce === true)) ||
+      !clientScopes.length ||
+      clientScopes.some((s) => !SCOPES.includes(s))
+    ) {
+      throw new Error("Invalid static OAuth client");
+    }
     clients.set(clientId, {
-      clientId, name: clientId, redirectUris: [...redirectUris], scopes: SCOPES, allowRefresh: true,
-      authMethod: clientSecret ? "static_secret" : "none", secretHash: clientSecret ? digest(clientSecret) : null,
+      clientId,
+      name: clientName?.trim() || clientId,
+      redirectUris: [...redirectUris],
+      allowedRedirectHosts: allowedRedirectHosts.map((h) => h.toLowerCase()),
+      grantTypes: [...grants],
+      allowNoPkce: confidential ? (allowNoPkce ?? true) : false,
+      scopes: clientScopes,
+      allowRefresh: grants.includes("refresh_token"),
+      authMethod: confidential ? "static_secret" : "none",
+      secretHash: confidential ? digest(clientSecret) : null,
     });
   }
   return clients;
@@ -79,20 +143,27 @@ async function register(req: Request, issuer: string, store: OAuthStore) {
   if (mediaType(req) !== "application/json") return error("invalid_client_metadata");
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) return error("invalid_client_metadata");
-  const { redirect_uris: uris, token_endpoint_auth_method: method = "none", grant_types: grants = GRANTS,
+  const { redirect_uris: uris, token_endpoint_auth_method: method = "none", grant_types: grants = DCR_GRANTS,
     response_types: responses = ["code"], client_name: name = "MCP Client", scope } = body as Record<string, unknown>;
   if (!Array.isArray(uris) || !uris.length || uris.length > 12 || !uris.every(validRedirect)) return error("invalid_redirect_uri");
   const allowed = scope === undefined ? SCOPES : typeof scope === "string" && scopes(scope);
   if (!allowed || (method !== "none" && method !== "client_secret_basic" && method !== "client_secret_post") ||
       typeof name !== "string" || !name.trim() || name.length > 120 ||
-      !Array.isArray(grants) || !grants.includes("authorization_code") || !grants.every(g => GRANTS.includes(g)) ||
+      !Array.isArray(grants) || !grants.includes("authorization_code") || !grants.every(g => DCR_GRANTS.includes(g as OAuthGrantType)) ||
       !Array.isArray(responses) || responses.length !== 1 || responses[0] !== "code") return error("invalid_client_metadata");
 
   const clientId = `hub_${randomToken()}`;
   const secret = method === "none" ? null : randomToken();
   store.register(issuer, {
-    clientId, redirectUris: uris, name, scopes: allowed, authMethod: method,
-    secretHash: secret ? digest(secret) : null, allowRefresh: grants.includes("refresh_token"),
+    clientId,
+    redirectUris: uris,
+    grantTypes: grants as OAuthGrantType[],
+    allowNoPkce: false,
+    name,
+    scopes: allowed,
+    authMethod: method,
+    secretHash: secret ? digest(secret) : null,
+    allowRefresh: grants.includes("refresh_token"),
   });
   return json({
     client_id: clientId, client_id_issued_at: Math.floor(Date.now() / 1000), client_name: name, redirect_uris: uris,
@@ -135,6 +206,7 @@ function authenticate(req: Request, form: URLSearchParams, lookup: (id: string) 
 }
 
 interface Pending extends Authorization {
+  actionPath: string;
   state: string | null;
   expiresAt: number;
   cookieHash: string;
@@ -162,7 +234,7 @@ function consent(item: Pending, name: string, csrf: string, cookie?: string) {
     <p><bdi>${escape(name)}</bdi> 请求访问以下资源。</p>
     <dl><dt>资源</dt><dd>${escape(item.resource)}</dd><dt>权限</dt><dd>${permissions} (${escape(item.scope)})</dd>
     <dt>回调地址</dt><dd><bdi>${escape(item.redirectUri)}</bdi></dd></dl>
-    <form method="post" action="/oauth/authorize"><input type="hidden" name="csrf" value="${escape(csrf)}">
+    <form method="post" action="${escape(item.actionPath)}"><input type="hidden" name="csrf" value="${escape(csrf)}">
     <label>管理员密码<input name="password" type="password" autocomplete="current-password" required></label>
     ${cookie ? "" : `<p role="alert">密码错误，请重试。</p>`}
     <div><button name="decision" value="approve">${icon(Check)}允许访问</button>
@@ -225,13 +297,13 @@ export function createOAuth(options: GatewayOptions) {
     return issuer === base.origin && resource.startsWith(prefix) && registered(resource.slice(prefix.length));
   }
 
-  function discovery(path: string, issuer: string, target?: Target) {
+  function discovery(path: string, issuer: string, scopedPrefix: string, target?: Target) {
     const match = METADATA.find(endpoint => path === endpoint || path.startsWith(endpoint + "/"));
     if (!match) return null;
     const suffix = path.slice(match.length);
     const resource = suffix ? issuer + suffix : target?.resource ?? issuer;
     if (suffix && !validResource(issuer, target, resource)) return error("invalid_target", 404);
-    if (match !== PROTECTED) return json(metadata(issuer));
+    if (match !== PROTECTED) return json(metadata(issuer, scopedPrefix ? issuer + scopedPrefix : issuer));
     return json({ resource, authorization_servers: [issuer], scopes_supported: SCOPES, bearer_methods_supported: ["header"] });
   }
 
@@ -239,13 +311,24 @@ export function createOAuth(options: GatewayOptions) {
     return `${cookieName}=${value}; Max-Age=${age}; Path=/; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
   }
 
-  function begin(params: URLSearchParams, issuer: string, target?: Target) {
+  function begin(params: URLSearchParams, issuer: string, actionPath: string, target?: Target) {
     const app = client(issuer, params.get("client_id") ?? "");
     const redirectUri = params.get("redirect_uri") ?? "";
-    if (hasDuplicates(params) || !app?.redirectUris.includes(redirectUri)) return error("invalid_request");
-    const challenge = params.get("code_challenge") ?? "";
-    if (params.get("response_type") !== "code" || params.get("code_challenge_method") !== "S256" ||
-        !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return error("invalid_request");
+    if (hasDuplicates(params) || !app || !clientAllowsGrant(app, "authorization_code") || !redirectAllowed(app, redirectUri)) {
+      return error("invalid_request");
+    }
+    if (params.get("response_type") !== "code") return error("invalid_request");
+    const rawChallenge = params.get("code_challenge");
+    const rawMethod = params.get("code_challenge_method");
+    let challenge = "";
+    if (rawChallenge === null && rawMethod === null) {
+      if (!app.secretHash || !app.allowNoPkce) return error("invalid_request");
+    } else {
+      if (rawMethod !== "S256" || !rawChallenge || !/^[A-Za-z0-9_-]{43}$/.test(rawChallenge)) {
+        return error("invalid_request");
+      }
+      challenge = rawChallenge;
+    }
     const resource = params.get("resource") ?? target?.resource;
     if (!resource || !validResource(issuer, target, resource)) return error("invalid_target");
     const granted = scopes(params.get("scope") ?? "mcp:read", app.scopes);
@@ -257,6 +340,7 @@ export function createOAuth(options: GatewayOptions) {
     const csrf = randomToken();
     const session = randomToken();
     const item: Pending = {
+      actionPath,
       clientId: app.clientId, issuer, resource, redirectUri, challenge, scope: granted.join(" "),
       cookieHash: digest(session), expiresAt: now + 600_000, state: params.get("state"),
     };
@@ -264,18 +348,18 @@ export function createOAuth(options: GatewayOptions) {
     return consent(item, app.name, csrf, cookie(session, 600));
   }
 
-  function confirm(req: Request, form: URLSearchParams, issuer: string, target?: Target) {
+  function confirm(req: Request, form: URLSearchParams, issuer: string, actionPath: string, target?: Target) {
     const origin = req.headers.get("origin");
     if (origin !== null && origin !== issuer) return error("access_denied", 403);
     const prefix = `${cookieName}=`;
     const cookies = req.headers.get("cookie")?.split(";").map(part => part.trim()).filter(part => part.startsWith(prefix));
     const key = digest(form.get("csrf") ?? "");
     const item = pending.get(key);
-    if (!item || item.issuer !== issuer || item.expiresAt <= Date.now() || cookies?.length !== 1 ||
+    if (!item || item.issuer !== issuer || item.actionPath !== actionPath || item.expiresAt <= Date.now() || cookies?.length !== 1 ||
         !matchesDigest(cookies[0]!.slice(prefix.length), item.cookieHash)) return error("access_denied", 403);
     if (!validResource(issuer, target, item.resource)) return error("invalid_target");
     const app = client(issuer, item.clientId);
-    if (!app?.redirectUris.includes(item.redirectUri)) return error("invalid_request");
+    if (!app || !redirectAllowed(app, item.redirectUri)) return error("invalid_request");
     const decision = form.get("decision") ?? "approve";
     if ((decision !== "approve" && decision !== "deny") ||
         [...form.keys()].some(k => !["decision", "password", "csrf"].includes(k))) return error("invalid_request");
@@ -317,22 +401,36 @@ export function createOAuth(options: GatewayOptions) {
 
     switch (form.get("grant_type")) {
       case "authorization_code": {
+        if (!clientAllowsGrant(app, "authorization_code")) return error("unauthorized_client");
         const code = form.get("code");
         const redirect = form.get("redirect_uri");
         const verifier = form.get("code_verifier");
-        if (!code || !redirect || !verifier) return error("invalid_request");
-        if (!app.redirectUris.includes(redirect) || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return error("invalid_grant");
-        const result = store.exchange(binding, code, redirect, verifier, app.allowRefresh);
+        const allowNoPkce = Boolean(app.secretHash && app.allowNoPkce);
+        if (!code || !redirect || (verifier === null && !allowNoPkce)) return error("invalid_request");
+        if (!redirectAllowed(app, redirect) || (verifier !== null && !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier))) {
+          return error("invalid_grant");
+        }
+        const result = store.exchange(binding, code, redirect, verifier, allowNoPkce, app.allowRefresh);
+        if (result === "missing_verifier") return error("invalid_request");
         return result ? json(result) : error("invalid_grant");
       }
       case "refresh_token": {
         const value = form.get("refresh_token");
-        if (!value || !app.allowRefresh) return error("invalid_request");
+        if (!value || !app.allowRefresh || !clientAllowsGrant(app, "refresh_token")) return error("invalid_request");
         const requested = form.get("scope");
         const granted = requested === null ? null : scopes(requested, app.scopes);
         if (requested !== null && !granted) return error("invalid_scope");
         const result = store.rotate(binding, value, granted?.join(" ") ?? null);
         return result ? json(result) : error("invalid_grant");
+      }
+      case "client_credentials": {
+        if (!app.secretHash || !clientAllowsGrant(app, "client_credentials")) return error("unauthorized_client");
+        const targetResource = resource ?? target?.resource;
+        if (!targetResource || !validResource(issuer, target, targetResource)) return error("invalid_target");
+        const requested = form.get("scope");
+        const granted = requested === null ? app.scopes : scopes(requested, app.scopes);
+        if (!granted) return error("invalid_scope");
+        return json(store.issueClientCredentials(issuer, app.clientId, targetResource, granted.join(" ")));
       }
       default:
         return error("unsupported_grant_type");
@@ -340,11 +438,16 @@ export function createOAuth(options: GatewayOptions) {
   }
 
   async function handle(req: Request, issuer: string, target?: Target): Promise<Response | null> {
-    const { pathname: path, searchParams } = new URL(req.url);
+    const { pathname, searchParams } = new URL(req.url);
     if (target ? !validTarget(issuer, target) : issuer !== base.origin) return error("invalid_target", 404);
+    const scopedPrefix = target && issuer === base.origin && pathname.startsWith(`/mcp/${target.slug}/`)
+      ? `/mcp/${target.slug}`
+      : "";
+    const path = scopedPrefix ? pathname.slice(scopedPrefix.length) : pathname;
+    const actionPath = `${scopedPrefix}/oauth/authorize`;
     if (req.method === "GET") {
-      if (path === "/oauth/authorize") return begin(searchParams, issuer, target);
-      return discovery(path, issuer, target);
+      if (path === "/oauth/authorize") return begin(searchParams, issuer, actionPath, target);
+      return discovery(path, issuer, scopedPrefix, target);
     }
     if (req.method !== "POST") return null;
     if (path === "/oauth/register") return canRegister() ? register(req, issuer, store) : error("slow_down", 429);
@@ -352,7 +455,7 @@ export function createOAuth(options: GatewayOptions) {
     if (searchParams.size || mediaType(req) !== "application/x-www-form-urlencoded") return error("invalid_request");
     const form = new URLSearchParams(await req.text());
     if (hasDuplicates(form)) return error("invalid_request");
-    if (path === "/oauth/authorize") return confirm(req, form, issuer, target);
+    if (path === "/oauth/authorize") return confirm(req, form, issuer, actionPath, target);
     return token(req, form, issuer, path === "/oauth/revoke", target);
   }
 
