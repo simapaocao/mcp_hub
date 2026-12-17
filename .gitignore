@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+config/servers.json
+*.sqlite
+*.sqlite3
+*.sqlite-*
+data/
+logs/
+*.log
+.narrafork/
+nf-worktree-*

@@ -1,0 +1,49 @@
+{
+  "servers": {
+    "xhs": {
+      "label": "小红书 MCP（本地示例）",
+      "location": "bridge",
+      "transport": "streamable-http",
+      "targetUrl": "http://127.0.0.1:18060/mcp",
+      "mode": "passthrough",
+      "allowedTools": [
+        "search_feeds",
+        "get_feed_detail",
+        "favorite_feed"
+      ],
+      "writeTools": ["favorite_feed"],
+      "timeoutMs": 60000
+    },
+    "paper": {
+      "label": "学术论文检索（本地 stdio 示例）",
+      "location": "bridge",
+      "transport": "stdio",
+      "command": "uv",
+      "args": ["run", "paper-search-mcp"],
+      "cwd": "E:/Code/paper-search-mcp",
+      "allowedTools": ["search_arxiv", "search_semantic", "read_arxiv_paper"],
+      "concurrency": 1,
+      "timeoutMs": 60000,
+      "idleTimeoutMs": 300000
+    },
+    "cloud-demo": {
+      "label": "云端 MCP（已禁用示例）",
+      "location": "cloud",
+      "transport": "streamable-http",
+      "targetUrl": "https://mcp.example.invalid/mcp",
+      "mode": "passthrough",
+      "enabled": false,
+      "allowedTools": ["search"],
+      "timeoutMs": 30000
+    }
+  },
+  "bundles": {
+    "research": {
+      "label": "科研与内容精选包",
+      "include": [
+        { "server": "paper", "prefix": "paper_", "tools": ["search_arxiv", "read_arxiv_paper"] },
+        { "server": "xhs", "prefix": "xhs_", "tools": ["search_feeds", "get_feed_detail"] }
+      ]
+    }
+  }
+}

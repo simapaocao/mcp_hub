@@ -1,0 +1,9 @@
+# 仅构建网关所需内容进入镜像，避免把本地密钥、数据和依赖带进上下文
+**
+!package.json
+!bun.lock
+!tsconfig.json
+!src/
+!src/**
+**/.env*
+**/servers.json

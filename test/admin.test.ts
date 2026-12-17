@@ -1,0 +1,677 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAdmin, type Admin, type AdminOAuth } from "../src/gateway/admin";
+import type { GatewayOptions, GrantSummary, Registry } from "../src/shared/types";
+
+const HTTPS_ORIGIN = "https://hub.example";
+const HTTP_ORIGIN = "http://hub.example";
+
+function makeRegistry(): Registry {
+  const base = {
+    location: "cloud" as const,
+    transport: "streamable-http" as const,
+    targetUrl: "https://upstream.invalid/mcp",
+    headers: { Authorization: "Bearer SUPERSECRET" },
+  };
+  return {
+    servers: {
+      xhs: {
+        ...base,
+        label: "小红书<script>alert(1)</script>",
+        mode: "passthrough",
+        allowedTools: ["read", "search"],
+        writeTools: ["publish"],
+      },
+      limited: {
+        ...base,
+        label: "受限服务",
+        allowedTools: ["search"],
+        writeTools: ["publish"],
+      },
+      disabled: {
+        ...base,
+        label: "配置禁用",
+        enabled: false,
+        allowedTools: ["read"],
+      },
+      paper: {
+        label: "论文",
+        location: "bridge",
+        transport: "stdio",
+        command: "uv",
+        args: ["run", "--token", "ARGSSECRET"],
+        env: { API_KEY: "ENVSECRET" },
+        writeTools: ["publish"],
+      },
+    },
+    bundles: {
+      research: {
+        label: "科研包",
+        include: [
+          { server: "paper", prefix: "paper_", tools: ["search", "publish"] },
+          { server: "limited", prefix: "lim_", tools: ["search", "secret"] },
+        ],
+      },
+      legacy: {
+        label: "旧包",
+        include: [{ server: "disabled", prefix: "old_", tools: ["read"] }],
+      },
+    },
+  };
+}
+
+function setCookies(res: Response): string[] {
+  const headers = res.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof headers.getSetCookie === "function") return headers.getSetCookie();
+  const single = res.headers.get("set-cookie");
+  return single ? [single] : [];
+}
+
+function cookieValue(res: Response, name: string): string | null {
+  for (const header of setCookies(res)) {
+    const first = header.split(";")[0] ?? "";
+    if (first.startsWith(`${name}=`)) return first.slice(name.length + 1);
+  }
+  return null;
+}
+
+function cookieHeader(name: string, value: string): string {
+  return `${name}=${value}`;
+}
+
+function hiddenCsrf(html: string): string {
+  const match = /name="csrf" value="([^"]+)"/.exec(html);
+  if (!match) throw new Error("csrf field not found");
+  return match[1]!;
+}
+
+function request(origin: string, path: string, init: RequestInit = {}): Request {
+  return new Request(`${origin}${path}`, init);
+}
+
+function form(fields: Record<string, string>): string {
+  return new URLSearchParams(fields).toString();
+}
+
+const FORM_HEADERS = { "Content-Type": "application/x-www-form-urlencoded" };
+
+interface Fixture {
+  admin: Admin;
+  registry: Registry;
+  grants: GrantSummary[];
+  revoked: string[];
+  oauth: AdminOAuth;
+}
+
+function makeFixture(overrides: Partial<GatewayOptions> = {}): Fixture {
+  const registry = makeRegistry();
+  const grants: GrantSummary[] = [
+    { id: "grant-1", clientId: "client<1>", resource: "https://hub.example/mcp/xhs", scopes: ["mcp:read", "mcp:write"] },
+  ];
+  const revoked: string[] = [];
+  const oauth: AdminOAuth = {
+    listGrants: () => grants,
+    revokeGrant: (id) => {
+      const index = grants.findIndex((item) => item.id === id);
+      if (index < 0) return false;
+      grants.splice(index, 1);
+      revoked.push(id);
+      return true;
+    },
+  };
+  const options: GatewayOptions = {
+    publicOrigin: HTTPS_ORIGIN,
+    adminPassword: "correct horse battery staple",
+    dbPath: ":memory:",
+    registry: () => registry,
+    ...overrides,
+  };
+  const admin = createAdmin(options, oauth);
+  return { admin, registry, grants, revoked, oauth };
+}
+
+async function login(admin: Admin, origin = HTTPS_ORIGIN, password = "correct horse battery staple") {
+  const prefix = origin === HTTPS_ORIGIN ? "__Host-" : "";
+  const page = await admin.handle(request(origin, "/admin"));
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  const csrf = hiddenCsrf(html);
+  const csrfCookie = cookieValue(page, `${prefix}hub-admin-csrf`);
+  expect(csrfCookie).toBe(csrf);
+  const res = await admin.handle(
+    request(origin, "/admin/login", {
+      method: "POST",
+      headers: { ...FORM_HEADERS, Origin: origin, Cookie: cookieHeader(`${prefix}hub-admin-csrf`, csrfCookie!) },
+      body: form({ password, csrf }),
+    }),
+  );
+  return { page, csrf, csrfCookie: csrfCookie!, res, prefix };
+}
+
+async function session(admin: Admin, origin = HTTPS_ORIGIN) {
+  const { res, prefix } = await login(admin, origin);
+  expect(res.status).toBe(303);
+  expect(res.headers.get("location")).toBe("/admin");
+  const cookie = cookieValue(res, `${prefix}hub-admin`);
+  expect(cookie).toBeTruthy();
+  const dash = await admin.handle(
+    request(origin, "/admin", { headers: { Cookie: cookieHeader(`${prefix}hub-admin`, cookie!) } }),
+  );
+  expect(dash.status).toBe(200);
+  const html = await dash.text();
+  return {
+    cookie: cookieHeader(`${prefix}hub-admin`, cookie!),
+    csrf: hiddenCsrf(html),
+    html,
+    cookieName: `${prefix}hub-admin`,
+    rawCookie: cookie!,
+  };
+}
+
+describe("createAdmin validation", () => {
+  test("rejects empty admin password and invalid dependencies", () => {
+    const registry = () => makeRegistry();
+    const oauth = { listGrants: () => [], revokeGrant: () => false };
+    expect(() => createAdmin({ publicOrigin: HTTPS_ORIGIN, adminPassword: "", dbPath: ":memory:", registry }, oauth)).toThrow();
+    expect(() => createAdmin({ publicOrigin: HTTPS_ORIGIN, adminPassword: "   ", dbPath: ":memory:", registry }, oauth)).toThrow();
+    expect(() => createAdmin({ publicOrigin: "https://hub.example/path", adminPassword: "x", dbPath: ":memory:", registry }, oauth)).toThrow();
+  });
+});
+
+describe("admin console routes and auth", () => {
+  test("unauthenticated GET /admin serves the login page with csrf cookie and CSP", async () => {
+    const { admin } = makeFixture();
+    const res = await admin.handle(request(HTTPS_ORIGIN, "/admin"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(res.headers.get("content-security-policy")).toContain("form-action 'self'");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    const html = await res.text();
+    expect(html).toContain('action="/admin/login"');
+    expect(html).toContain('name="password"');
+    expect(html).toContain('lang="zh-CN"');
+    const cookie = cookieValue(res, "__Host-hub-admin-csrf");
+    expect(cookie).toBeTruthy();
+    const raw = setCookies(res).join("\n");
+    expect(raw).toContain("HttpOnly");
+    expect(raw).toContain("SameSite=Strict");
+    expect(raw).toContain("Secure");
+    expect(raw).toContain("Path=/");
+    expect(html).not.toContain("SUPERSECRET");
+  });
+
+  test("http publicOrigin uses hostless cookie names without Secure", async () => {
+    const { admin } = makeFixture({ publicOrigin: HTTP_ORIGIN });
+    const page = await admin.handle(request(HTTP_ORIGIN, "/admin"));
+    const raw = setCookies(page).join("\n");
+    expect(raw).toContain("hub-admin-csrf=");
+    expect(raw).not.toContain("__Host-");
+    expect(raw).not.toContain("Secure");
+  });
+
+  test("login rejects wrong password, bad csrf and cross-origin requests", async () => {
+    const { admin } = makeFixture();
+    const page = await admin.handle(request(HTTPS_ORIGIN, "/admin"));
+    const csrf = hiddenCsrf(await page.text());
+    const csrfCookie = cookieValue(page, "__Host-hub-admin-csrf")!;
+
+    const wrong = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/login", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
+        body: form({ password: "wrong", csrf }),
+      }),
+    );
+    expect(wrong.status).toBe(401);
+    expect(cookieValue(wrong, "__Host-hub-admin")).toBeNull();
+
+    const badCsrf = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/login", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
+        body: form({ password: "correct horse battery staple", csrf: "forged" }),
+      }),
+    );
+    expect(badCsrf.status).toBe(403);
+
+    const crossOrigin = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/login", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: "https://evil.example", Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
+        body: form({ password: "correct horse battery staple", csrf }),
+      }),
+    );
+    expect(crossOrigin.status).toBe(403);
+
+    const noOrigin = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/login", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
+        body: form({ password: "correct horse battery staple", csrf }),
+      }),
+    );
+    expect(noOrigin.status).toBe(403);
+
+    const extra = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/login", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
+        body: form({ password: "correct horse battery staple", csrf, redirect: "https://evil.example" }),
+      }),
+    );
+    expect(extra.status).toBe(400);
+  });
+
+  test("successful login sets HttpOnly SameSite=Strict session cookie and opens the dashboard", async () => {
+    const { admin } = makeFixture();
+    const { res } = await login(admin);
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/admin");
+    const raw = setCookies(res).join("\n");
+    expect(raw).toContain("__Host-hub-admin=");
+    expect(raw).toContain("HttpOnly");
+    expect(raw).toContain("SameSite=Strict");
+    expect(raw).toContain("Secure");
+    const cookie = cookieValue(res, "__Host-hub-admin");
+    expect(cookie).toBeTruthy();
+    const dash = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: cookieHeader("__Host-hub-admin", cookie!) } }),
+    );
+    expect(dash.status).toBe(200);
+    const html = await dash.text();
+    expect(html).toContain("小红书&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("科研包");
+    expect(html).toContain("未知");
+    expect(html).toContain("未配置工具白名单");
+    expect(html).toContain("client&lt;1&gt;");
+    expect(html).toContain("grant-1");
+    expect(html).not.toContain("SUPERSECRET");
+    expect(html).not.toContain("ARGSSECRET");
+    expect(html).not.toContain("ENVSECRET");
+    expect(html).not.toContain("upstream.invalid");
+    expect(html).not.toContain("correct horse battery staple");
+    expect(html).not.toContain("<script");
+  });
+
+  test("mutations require a session, same-origin and the session csrf", async () => {
+    const { admin } = makeFixture();
+    const s = await session(admin);
+    const base = {
+      method: "POST",
+      headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+    };
+
+    const anonymous = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN },
+        body: form({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "off" }),
+      }),
+    );
+    expect(anonymous.status).toBe(401);
+    expect(admin.isEnabled("xhs")).toBe(true);
+
+    const forged = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        ...base,
+        body: form({ csrf: "forged", slug: "xhs", switch: "enabled", value: "off" }),
+      }),
+    );
+    expect(forged.status).toBe(403);
+    expect(admin.isEnabled("xhs")).toBe(true);
+
+    const cross = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: "https://evil.example", Cookie: s.cookie },
+        body: form({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "off" }),
+      }),
+    );
+    expect(cross.status).toBe(403);
+    expect(admin.isEnabled("xhs")).toBe(true);
+
+    const noOrigin = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Cookie: s.cookie },
+        body: form({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "off" }),
+      }),
+    );
+    expect(noOrigin.status).toBe(403);
+
+    const sameReferer = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Referer: `${HTTPS_ORIGIN}/admin`, Cookie: s.cookie },
+        body: form({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "off" }),
+      }),
+    );
+    expect(sameReferer.status).toBe(303);
+    expect(admin.isEnabled("xhs")).toBe(false);
+
+    const json = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: JSON.stringify({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "on" }),
+      }),
+    );
+    expect(json.status).toBe(415);
+
+    const huge = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        ...base,
+        body: form({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "on", pad: "a".repeat(70 * 1024) }),
+      }),
+    );
+    expect(huge.status).toBe(413);
+
+    const getToggle = await admin.handle(request(HTTPS_ORIGIN, "/admin/toggle"));
+    expect(getToggle.status).toBe(404);
+    const other = await admin.handle(request(HTTPS_ORIGIN, "/admin/other", { headers: { Cookie: s.cookie } }));
+    expect(other.status).toBe(404);
+    const put = await admin.handle(request(HTTPS_ORIGIN, "/admin/toggle", { method: "PUT" }));
+    expect(put.status).toBe(405);
+  });
+
+  test("logout clears the session and the old cookie is rejected", async () => {
+    const { admin } = makeFixture();
+    const s = await session(admin);
+    const anonymousLogout = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/logout", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN },
+        body: form({ csrf: s.csrf }),
+      }),
+    );
+    expect(anonymousLogout.status).toBe(401);
+
+    const badLogout = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/logout", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: form({ csrf: "forged" }),
+      }),
+    );
+    expect(badLogout.status).toBe(403);
+
+    const logout = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/logout", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: form({ csrf: s.csrf }),
+      }),
+    );
+    expect(logout.status).toBe(303);
+    expect(logout.headers.get("location")).toBe("/admin");
+    expect(setCookies(logout).join("\n")).toContain("__Host-hub-admin=; Path=/; Max-Age=0");
+
+    const after = await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }));
+    expect(await after.text()).toContain('action="/admin/login"');
+    const replay = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/toggle", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: form({ csrf: s.csrf, slug: "xhs", switch: "enabled", value: "off" }),
+      }),
+    );
+    expect(replay.status).toBe(401);
+    expect(admin.isEnabled("xhs")).toBe(true);
+  });
+
+  test("repeated password failures are rate limited", async () => {
+    const { admin } = makeFixture();
+    const prefix = "__Host-";
+    let csrf = "";
+    let cookie = "";
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const page = await admin.handle(request(HTTPS_ORIGIN, "/admin"));
+      csrf = hiddenCsrf(await page.text());
+      cookie = cookieValue(page, `${prefix}hub-admin-csrf`)!;
+      const res = await admin.handle(
+        request(HTTPS_ORIGIN, "/admin/login", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookieHeader(`${prefix}hub-admin-csrf`, cookie) },
+          body: form({ password: "wrong", csrf }),
+        }),
+      );
+      expect(res.status).toBe(401);
+    }
+    const page = await admin.handle(request(HTTPS_ORIGIN, "/admin"));
+    csrf = hiddenCsrf(await page.text());
+    cookie = cookieValue(page, `${prefix}hub-admin-csrf`)!;
+    const limited = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/login", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookieHeader(`${prefix}hub-admin-csrf`, cookie) },
+        body: form({ password: "correct horse battery staple", csrf }),
+      }),
+    );
+    expect(limited.status).toBe(429);
+  });
+
+  test("revoking a grant calls oauth.revokeGrant and requires csrf", async () => {
+    const { admin, grants, revoked } = makeFixture();
+    const s = await session(admin);
+    const bad = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/revoke", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: form({ csrf: "forged", id: "grant-1" }),
+      }),
+    );
+    expect(bad.status).toBe(403);
+    expect(revoked).toEqual([]);
+
+    const ok = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/revoke", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: form({ csrf: s.csrf, id: "grant-1" }),
+      }),
+    );
+    expect(ok.status).toBe(303);
+    expect(revoked).toEqual(["grant-1"]);
+    expect(grants).toEqual([]);
+
+    const missing = await admin.handle(
+      request(HTTPS_ORIGIN, "/admin/revoke", {
+        method: "POST",
+        headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+        body: form({ csrf: s.csrf, id: "grant-1" }),
+      }),
+    );
+    expect(missing.status).toBe(404);
+
+    const after = await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }));
+    expect(await after.text()).toContain("暂无有效授权");
+  });
+});
+
+describe("policy switches", () => {
+  test("defaults: config enabled unless disabled, writes off, whitelists enforced", () => {
+    const { admin } = makeFixture();
+    expect(admin.isEnabled("xhs")).toBe(true);
+    expect(admin.isEnabled("paper")).toBe(true);
+    expect(admin.isEnabled("research")).toBe(true);
+    expect(admin.isEnabled("disabled")).toBe(false);
+    expect(admin.isEnabled("legacy")).toBe(true);
+    expect(admin.isEnabled("unknown")).toBe(false);
+    expect(admin.isEnabled("constructor")).toBe(false);
+    expect(admin.isEnabled("__proto__")).toBe(false);
+
+    for (const slug of ["xhs", "paper", "disabled", "research", "legacy", "unknown"]) {
+      expect(admin.canWrite(slug)).toBe(false);
+    }
+
+    expect(admin.allowsTool("xhs", "read")).toBe(true);
+    expect(admin.allowsTool("xhs", "search")).toBe(true);
+    expect(admin.allowsTool("xhs", "publish")).toBe(false);
+    expect(admin.allowsTool("xhs", "other")).toBe(false);
+    expect(admin.allowsTool("xhs", "")).toBe(false);
+    expect(admin.allowsTool("paper", "anything")).toBe(true);
+    expect(admin.allowsTool("disabled", "read")).toBe(false);
+    expect(admin.allowsTool("research", "paper_search")).toBe(true);
+    expect(admin.allowsTool("research", "paper_publish")).toBe(true);
+    expect(admin.allowsTool("research", "paper_other")).toBe(false);
+    expect(admin.allowsTool("research", "lim_search")).toBe(true);
+    expect(admin.allowsTool("research", "lim_secret")).toBe(false);
+    expect(admin.allowsTool("research", "search")).toBe(false);
+    expect(admin.allowsTool("legacy", "old_read")).toBe(false);
+    expect(admin.allowsTool("unknown", "read")).toBe(false);
+  });
+
+  test("toggles are per slug, persisted and never enable config-disabled entries", async () => {
+    const { admin } = makeFixture();
+    const s = await session(admin);
+    const post = (fields: Record<string, string>) =>
+      admin.handle(
+        request(HTTPS_ORIGIN, "/admin/toggle", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+          body: form({ csrf: s.csrf, ...fields }),
+        }),
+      );
+
+    expect((await post({ slug: "xhs", switch: "enabled", value: "off" })).status).toBe(303);
+    expect(admin.isEnabled("xhs")).toBe(false);
+    expect(admin.allowsTool("xhs", "read")).toBe(false);
+    expect(admin.isEnabled("paper")).toBe(true);
+    expect(admin.allowsTool("xhs", "read")).toBe(false);
+
+    expect((await post({ slug: "xhs", switch: "write", value: "on" })).status).toBe(303);
+    expect(admin.canWrite("xhs")).toBe(false);
+    expect((await post({ slug: "xhs", switch: "enabled", value: "on" })).status).toBe(303);
+    expect(admin.isEnabled("xhs")).toBe(true);
+    expect(admin.canWrite("xhs")).toBe(true);
+    expect(admin.canWrite("paper")).toBe(false);
+
+    expect((await post({ slug: "research", switch: "write", value: "on" })).status).toBe(303);
+    expect(admin.canWrite("research")).toBe(true);
+    expect(admin.canWrite("xhs")).toBe(true);
+    expect(admin.canWrite("paper")).toBe(false);
+
+    expect((await post({ slug: "paper", switch: "enabled", value: "off" })).status).toBe(303);
+    expect(admin.isEnabled("paper")).toBe(false);
+    expect(admin.allowsTool("research", "paper_search")).toBe(false);
+    expect(admin.allowsTool("research", "lim_search")).toBe(true);
+    expect(admin.canWrite("research")).toBe(true);
+
+    const blocked = await post({ slug: "disabled", switch: "enabled", value: "on" });
+    expect(blocked.status).toBe(409);
+    expect(admin.isEnabled("disabled")).toBe(false);
+    const blockedWrite = await post({ slug: "disabled", switch: "write", value: "on" });
+    expect(blockedWrite.status).toBe(409);
+    expect(admin.canWrite("disabled")).toBe(false);
+    expect(admin.allowsTool("disabled", "read")).toBe(false);
+
+    expect((await post({ slug: "legacy", switch: "enabled", value: "off" })).status).toBe(303);
+    expect((await post({ slug: "legacy", switch: "enabled", value: "on" })).status).toBe(303);
+    expect(admin.isEnabled("legacy")).toBe(true);
+    expect(admin.allowsTool("legacy", "old_read")).toBe(false);
+
+    expect((await post({ slug: "missing", switch: "enabled", value: "on" })).status).toBe(404);
+    expect((await post({ slug: "xhs", switch: "bogus", value: "on" })).status).toBe(400);
+    expect((await post({ slug: "xhs", switch: "enabled", value: "maybe" })).status).toBe(400);
+
+    const dash = await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }));
+    const html = await dash.text();
+    expect(html).toContain("配置禁用");
+    expect(html).toContain("写操作已开");
+    expect(html).toContain("已停用");
+  });
+});
+
+describe("audit and persistence", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  test("record stores only status, time, slug and safe method; dashboard shows latest state", async () => {
+    const { admin } = makeFixture();
+    admin.record("xhs", 200, "tools/call");
+    admin.record("research", 502, "POST");
+    admin.record("paper", 200, "<script>alert(1)</script>");
+    admin.record("bad slug", 200, "GET");
+
+    const s = await session(admin);
+    expect(s.html).toContain("最近正常");
+    expect(s.html).toContain("HTTP 200");
+    expect(s.html).toContain("最近异常");
+    expect(s.html).toContain("HTTP 502");
+    expect(s.html).not.toContain("<script>alert(1)</script>");
+    expect(s.html).not.toContain("bad slug");
+    expect(s.html).not.toContain("tools/call");
+
+    admin.record("xhs", 999, "secret token=abc");
+    const after = await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }));
+    const html = await after.text();
+    expect(html).toContain("HTTP 0");
+    expect(html).not.toContain("secret token=abc");
+    expect(html).not.toContain("HTTP 999");
+  });
+
+  test("switches, status and audit persist in hub_admin_ tables across restarts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hub-admin-"));
+    dirs.push(dir);
+    const dbPath = join(dir, "nested", "hub.sqlite");
+    const first = makeFixture({ dbPath });
+    const s = await session(first.admin);
+    const toggle = (fields: Record<string, string>) =>
+      first.admin.handle(
+        request(HTTPS_ORIGIN, "/admin/toggle", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: s.cookie },
+          body: form({ csrf: s.csrf, ...fields }),
+        }),
+      );
+    expect((await toggle({ slug: "xhs", switch: "enabled", value: "off" })).status).toBe(303);
+    expect((await toggle({ slug: "paper", switch: "write", value: "on" })).status).toBe(303);
+    first.admin.record("xhs", 503, "tools/list");
+    first.admin.close();
+
+    const second = makeFixture({ dbPath });
+    expect(second.admin.isEnabled("xhs")).toBe(false);
+    expect(second.admin.isEnabled("paper")).toBe(true);
+    expect(second.admin.canWrite("paper")).toBe(true);
+    expect(second.admin.canWrite("xhs")).toBe(false);
+    expect(second.admin.allowsTool("research", "paper_search")).toBe(true);
+    const s2 = await session(second.admin);
+    expect(s2.html).toContain("HTTP 503");
+    expect(s2.html).toContain("最近异常");
+    second.admin.close();
+
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const tables = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'hub_admin_%' ORDER BY name")
+        .all()
+        .map((row) => row.name);
+      expect(tables).toEqual(["hub_admin_audit", "hub_admin_status", "hub_admin_switches"]);
+      const auditColumns = db
+        .query<{ name: string }, []>("PRAGMA table_info(hub_admin_audit)")
+        .all()
+        .map((row) => row.name);
+      expect(auditColumns).toEqual(["id", "slug", "status", "at", "method"]);
+      const audit = db.query<{ slug: string; status: number; method: string }, []>("SELECT slug, status, method FROM hub_admin_audit").all();
+      expect(audit).toEqual([{ slug: "xhs", status: 503, method: "tools/list" }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("closed admin refuses requests and ignores records", async () => {
+    const { admin } = makeFixture();
+    admin.close();
+    admin.record("xhs", 200, "GET");
+    const res = await admin.handle(request(HTTPS_ORIGIN, "/admin"));
+    expect(res.status).toBe(503);
+  });
+});
