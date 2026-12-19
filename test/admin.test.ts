@@ -189,6 +189,7 @@ describe("admin console routes and auth", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
     expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("referrer-policy")).toBe("same-origin");
     expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(res.headers.get("content-security-policy")).toContain("form-action 'self'");
     expect(res.headers.get("x-frame-options")).toBe("DENY");
@@ -229,6 +230,7 @@ describe("admin console routes and auth", () => {
       }),
     );
     expect(wrong.status).toBe(401);
+    expect(wrong.headers.get("referrer-policy")).toBe("same-origin");
     expect(cookieValue(wrong, "__Host-hub-admin")).toBeNull();
 
     const badCsrf = await admin.handle(
@@ -240,14 +242,16 @@ describe("admin console routes and auth", () => {
     );
     expect(badCsrf.status).toBe(403);
 
-    const crossOrigin = await admin.handle(
-      request(HTTPS_ORIGIN, "/admin/login", {
-        method: "POST",
-        headers: { ...FORM_HEADERS, Origin: "https://evil.example", Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
-        body: form({ password: "correct horse battery staple", csrf }),
-      }),
-    );
-    expect(crossOrigin.status).toBe(403);
+    for (const origin of ["https://evil.example", "null"]) {
+      const crossOrigin = await admin.handle(
+        request(HTTPS_ORIGIN, "/admin/login", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: origin, Cookie: cookieHeader("__Host-hub-admin-csrf", csrfCookie) },
+          body: form({ password: "correct horse battery staple", csrf }),
+        }),
+      );
+      expect(crossOrigin.status).toBe(403);
+    }
 
     const noOrigin = await admin.handle(
       request(HTTPS_ORIGIN, "/admin/login", {
@@ -284,6 +288,7 @@ describe("admin console routes and auth", () => {
       request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: cookieHeader("__Host-hub-admin", cookie!) } }),
     );
     expect(dash.status).toBe(200);
+    expect(dash.headers.get("referrer-policy")).toBe("same-origin");
     const html = await dash.text();
     expect(html).toContain("小红书&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>alert(1)</script>");
