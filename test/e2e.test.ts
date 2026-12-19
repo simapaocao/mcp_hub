@@ -122,7 +122,7 @@ function startCloudStreamableUpstream() {
     await httpServer.stop(true);
   });
 
-  return { origin: httpServer.url.origin, seenHeaders };
+  return { origin: httpServer.url.origin, seenHeaders, activeSessionCount: () => sessions.size };
 }
 
 function startLegacySseUpstream() {
@@ -202,7 +202,7 @@ function startLegacySseUpstream() {
     await httpServer.stop(true);
   });
 
-  return { origin: httpServer.url.origin, seenHeaders };
+  return { origin: httpServer.url.origin, seenHeaders, activeSessionCount: () => sessions.size };
 }
 
 function createE2EHarness() {
@@ -1199,5 +1199,53 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
     expect(JSON.parse((echo2.content as Array<{ text: string }>)[0]!.text).value).toBe("oauth2-3lo-ok");
     await transport2.terminateSession();
     await transport2.close();
+  }, 30_000);
+
+  test("probes live tools across Bridge stdio, Cloud Streamable HTTP and Legacy SSE from /admin without leaking upstream sessions", async () => {
+    const h = createE2EHarness();
+
+    const loginGet = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`);
+    const csrfCookie = assertHostSecureCookie(loginGet, "__Host-hub-admin-csrf", "Strict");
+    const loginCsrf = /name="csrf" value="([^"]+)"/.exec(await loginGet.text())![1]!;
+    const loginPost = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin/login`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: csrfCookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf: loginCsrf, password: ADMIN_PASSWORD }),
+    });
+    expect(loginPost.status).toBe(303);
+    const sessionCookie = assertHostSecureCookie(loginPost, "__Host-hub-admin", "Strict");
+
+    const dash0 = await (await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`, { headers: { cookie: sessionCookie } })).text();
+    const adminCsrf = /name="csrf" value="([^"]+)"/.exec(dash0)![1]!;
+
+    // Probe all 3 configured servers concurrently (paper: bridge stdio, cloud: streamable-http, legacy: sse)
+    const probeAllRes = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin/probe`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: sessionCookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf: adminCsrf, slug: "*" }),
+    });
+    expect(probeAllRes.status).toBe(303);
+
+    // Temporary probe sessions on Cloud HTTP upstream are immediately DELETEd (zero leaked sessions)
+    expect(h.cloud.activeSessionCount()).toBe(0);
+
+    const dash1 = await (await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`, { headers: { cookie: sessionCookie } })).text();
+    expect(dash1).toContain("已完成 3 个服务的工具探测（成功 3 个，2 个服务存在白名单差异）");
+    // paper (stdio) has ["echo"] in allowedTools and ["echo"] upstream -> synced
+    expect(dash1).toContain("已与上游同步（共 1 个工具");
+    // cloud has ["search", "publish"] in allowedTools and ["search", "publish", "internal_secret"] upstream -> + internal_secret
+    expect(dash1).toContain("+ internal_secret");
+    // legacy has ["lookup"] in allowedTools and ["lookup", "unlisted"] upstream -> + unlisted
+    expect(dash1).toContain("+ unlisted");
+
+    // Hot-reload servers.json: add "unlisted" to legacy.allowedTools and add a non-existent "ghost_tool" to paper.allowedTools
+    const nextReg: Registry = structuredClone(h.initialRegistry);
+    nextReg.servers.legacy!.allowedTools = ["lookup", "unlisted"];
+    nextReg.servers.paper!.allowedTools = ["echo", "ghost_tool"];
+    h.writeRegistryAtomic(nextReg);
+
+    const dash2 = await (await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`, { headers: { cookie: sessionCookie } })).text();
+    expect(dash2).toContain("已与上游同步（共 2 个工具");
+    expect(dash2).toContain("ghost_tool · 上游已移除");
   }, 30_000);
 });

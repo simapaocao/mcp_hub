@@ -3,7 +3,8 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAdmin, type Admin, type AdminOAuth } from "../src/gateway/admin";
+import { createAdmin, type Admin, type AdminOAuth, type AdminProber } from "../src/gateway/admin";
+import { UpstreamError } from "../src/gateway/virtual-upstream";
 import type { GatewayOptions, GrantSummary, Registry } from "../src/shared/types";
 
 const HTTPS_ORIGIN = "https://hub.example";
@@ -106,7 +107,7 @@ interface Fixture {
   oauth: AdminOAuth;
 }
 
-function makeFixture(overrides: Partial<GatewayOptions> = {}): Fixture {
+function makeFixture(overrides: Partial<GatewayOptions> = {}, prober?: AdminProber): Fixture {
   const registry = makeRegistry();
   const grants: GrantSummary[] = [
     { id: "grant-1", clientId: "client<1>", resource: "https://hub.example/mcp/xhs", scopes: ["mcp:read", "mcp:write"] },
@@ -129,7 +130,7 @@ function makeFixture(overrides: Partial<GatewayOptions> = {}): Fixture {
     registry: () => registry,
     ...overrides,
   };
-  const admin = createAdmin(options, oauth);
+  const admin = createAdmin(options, oauth, prober);
   return { admin, registry, grants, revoked, oauth };
 }
 
@@ -786,5 +787,94 @@ describe("audit and persistence", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("probes live upstream tools per server and across all servers, highlighting unlisted/stale tools and redacting errors", async () => {
+    const probedSlugs: string[] = [];
+    const liveCatalog: Record<string, string[] | (() => never)> = {
+      // xhs allowedTools: ["read", "search"], writeTools: ["publish"] -> "read" removed upstream, "publish" & "create_post" newly added!
+      xhs: ["search", "publish", "create_post"],
+      // limited allowedTools: ["search"] -> matches upstream ("secret" in research bundle is missing upstream!)
+      limited: ["search"],
+      // paper has no allowedTools (passthrough all), writeTools: ["publish"]
+      paper: () => {
+        throw new Error("Bearer SUPERSECRET ENVSECRET https://upstream.invalid/mcp");
+      },
+    };
+    const { admin, registry } = makeFixture({}, async (slug) => {
+      probedSlugs.push(slug);
+      const entry = liveCatalog[slug];
+      if (typeof entry === "function") return entry();
+      if (!entry) throw new UpstreamError(502);
+      return entry;
+    });
+
+    const s = await session(admin);
+    const postProbe = (fields: Record<string, string>, cookie = s.cookie) =>
+      admin.handle(
+        request(HTTPS_ORIGIN, "/admin/probe", {
+          method: "POST",
+          headers: { ...FORM_HEADERS, Origin: HTTPS_ORIGIN, Cookie: cookie },
+          body: form(fields),
+        }),
+      );
+
+    // Auth, CSRF, field validation, unknown/bundle/config-disabled checks
+    expect((await postProbe({ csrf: s.csrf, slug: "xhs" }, "")).status).toBe(401);
+    expect((await postProbe({ csrf: "bad", slug: "xhs" })).status).toBe(403);
+    expect((await postProbe({ csrf: s.csrf, slug: "xhs", extra: "1" })).status).toBe(400);
+    expect((await postProbe({ csrf: s.csrf, slug: "BAD_SLUG" })).status).toBe(400);
+    expect((await postProbe({ csrf: s.csrf, slug: "research" })).status).toBe(404);
+    expect((await postProbe({ csrf: s.csrf, slug: "disabled" })).status).toBe(409);
+
+    // 1. Single-server probe on xhs detects +publish (write), +create_post, and stale "read"
+    const p1 = await postProbe({ csrf: s.csrf, slug: "xhs" });
+    expect(p1.status).toBe(303);
+    expect(probedSlugs).toEqual(["xhs"]);
+
+    // HEAD does not consume session.notice
+    expect((await admin.handle(request(HTTPS_ORIGIN, "/admin", { method: "HEAD", headers: { Cookie: s.cookie } }))).status).toBe(200);
+
+    const html1 = await (await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }))).text();
+    expect(html1).toContain("已完成 xhs 工具探测：上游共 3 个工具（新增未放行 2 个，上游已移除 1 个）");
+    expect(html1).toContain("read · 上游已移除");
+    expect(html1).toContain("+ publish · 写");
+    expect(html1).toContain("+ create_post");
+    expect(html1).toContain('&quot;allowedTools&quot;: [&quot;search&quot;,&quot;publish&quot;,&quot;create_post&quot;]');
+
+    // Subsequent GET clears one-time notice banner while retaining per-row probe diff
+    const html1After = await (await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }))).text();
+    expect(html1After).not.toContain("已完成 xhs 工具探测");
+    expect(html1After).toContain("+ create_post");
+
+    // Hot-updating registry.servers.xhs.allowedTools immediately switches xhs row to "已与上游同步"
+    registry.servers.xhs!.allowedTools = ["search", "publish", "create_post"];
+    const htmlSynced = await (await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }))).text();
+    expect(htmlSynced).toContain("已与上游同步（共 3 个工具");
+
+    // 2. Probe all enabled servers ("*"): skips config-disabled, redacts paper error (no Bridge configured), and marks stale bundle tool
+    probedSlugs.length = 0;
+    const pAll = await postProbe({ csrf: s.csrf, slug: "*" });
+    expect(pAll.status).toBe(303);
+    expect(probedSlugs.sort()).toEqual(["limited", "paper", "xhs"]);
+
+    const htmlAll = await (await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }))).text();
+    expect(htmlAll).toContain("已完成 3 个服务的工具探测（成功 2 个，失败 1 个，白名单均已同步）");
+    expect(htmlAll).toContain("探测失败：未配置 Bridge 连接");
+    // Bundle "research" includes lim_secret from "limited", which only returned ["search"] -> highlighted as stale!
+    expect(htmlAll).toContain("lim_secret · 上游已移除");
+    expect(htmlAll).not.toContain("SUPERSECRET");
+    expect(htmlAll).not.toContain("ENVSECRET");
+    expect(htmlAll).not.toContain("upstream.invalid");
+
+    // Now simulate paper succeeding with no allowedTools configured -> renders live tools under passthrough mode
+    liveCatalog.paper = ["arxiv_search", "publish"];
+    expect((await postProbe({ csrf: s.csrf, slug: "paper" })).status).toBe(303);
+    const htmlPaperOk = await (await admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s.cookie } }))).text();
+    expect(htmlPaperOk).toContain("未配置工具白名单（全量放行）");
+    expect(htmlPaperOk).toContain("arxiv_search");
+    expect(htmlPaperOk).toContain("publish · 写");
+    expect(htmlPaperOk).toContain("实时探测共 2 个工具");
+    admin.close();
   });
 });

@@ -2,7 +2,7 @@ import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, type JSONRPCMessa
 import type { GatewayOptions, Policy, Principal, Registry, Target } from "../shared/types";
 import { createProxy } from "./proxy-http";
 import { error, filterList, readMessage, toolName, type Fields, type RpcId } from "./virtual-protocol";
-import { connectionKey, Upstream, UpstreamError } from "./virtual-upstream";
+import { connectionKey, probeUpstreamTools, Upstream, UpstreamError } from "./virtual-upstream";
 
 interface Route {
   source: string;
@@ -248,11 +248,16 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
     return response;
   }
 
+  async function probe(slug: string, signal?: AbortSignal): Promise<string[]> {
+    if (closed) throw new UpstreamError(503);
+    return probeUpstreamTools(options, proxy, slug, signal);
+  }
+
   function close() {
     if (closed) return;
     closed = true;
     clearInterval(sweep);
     void Promise.all([...sessions.keys()].map(release)).finally(() => proxy.close());
   }
-  return { handle, close };
+  return { handle, probe, close };
 }

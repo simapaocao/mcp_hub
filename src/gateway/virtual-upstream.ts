@@ -1,4 +1,4 @@
-import { SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
+import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import type { GatewayOptions, ServerConfig } from "../shared/types";
 import type { createProxy } from "./proxy-http";
@@ -244,5 +244,25 @@ export class Upstream {
     } catch {
       // A restarted or removed upstream may no longer recognize this session.
     }
+  }
+}
+
+export async function probeUpstreamTools(
+  options: GatewayOptions,
+  proxy: ReturnType<typeof createProxy>,
+  slug: string,
+  outerSignal?: AbortSignal,
+): Promise<string[]> {
+  const server = Object.hasOwn(options.registry().servers, slug) ? options.registry().servers[slug] : undefined;
+  if (!server || server.enabled === false) throw new UpstreamError(404);
+  const timeout = AbortSignal.timeout(Math.min(server.timeoutMs ?? 15_000, 20_000));
+  const req = new Request(options.publicOrigin, { signal: outerSignal });
+  const client = new Upstream(options, proxy, slug, LATEST_PROTOCOL_VERSION, server);
+  try {
+    const signal = await client.connect(req, timeout);
+    const tools = await client.list(signal);
+    return [...tools.keys()];
+  } finally {
+    await client.close();
   }
 }

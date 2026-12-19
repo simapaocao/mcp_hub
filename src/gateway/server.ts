@@ -98,8 +98,9 @@ export function createGateway(options: GatewayOptions) {
   const allowed = new Set(options.allowedOrigins?.map((value) => origin(value).origin));
   options = { ...options, publicOrigin: base.origin };
   const oauth = createOAuth(options);
-  const admin = createAdmin(options, oauth);
-  const mcp = createMcp(options, admin);
+  let mcp!: ReturnType<typeof createMcp>;
+  const admin = createAdmin(options, oauth, (slug, signal) => mcp.probe(slug, signal));
+  mcp = createMcp(options, admin);
   let closed = false;
 
   async function route(req: Request, url: URL, issuer: string, subdomain?: string): Promise<Response> {

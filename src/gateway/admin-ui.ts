@@ -13,6 +13,7 @@ import {
   Plus,
   Power,
   PowerOff,
+  RefreshCw,
   Server,
   ShieldCheck,
   Trash2,
@@ -26,6 +27,14 @@ export interface StatusInfo {
   method: string;
 }
 
+export interface ProbeInfo {
+  ok: boolean;
+  at: number;
+  durationMs: number;
+  upstreamTools: string[];
+  error?: string;
+}
+
 export interface ServerRow {
   slug: string;
   label: string;
@@ -37,6 +46,7 @@ export interface ServerRow {
   allowedTools: string[] | null;
   writeTools: string[];
   status?: StatusInfo;
+  probe?: ProbeInfo;
 }
 
 export interface BundleIncludeRow {
@@ -44,6 +54,7 @@ export interface BundleIncludeRow {
   prefix: string;
   tools: string[];
   writeTools: string[];
+  upstreamTools?: string[];
 }
 
 export interface BundleRow {
@@ -113,6 +124,8 @@ body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang S
 header.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
 h1 { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; margin: 0; }
 h2 { font-size: 15px; font-weight: 600; margin: 22px 0 8px; display: flex; align-items: center; gap: 6px; }
+.sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 22px 0 8px; flex-wrap: wrap; }
+.sec-head h2 { margin: 0; }
 .count { font-size: 12px; font-weight: 400; color: #6b7280; border: 1px solid #e5e7eb; border-radius: 999px; padding: 0 6px; }
 .muted { color: #6b7280; }
 .small { font-size: 12px; }
@@ -132,9 +145,21 @@ th { font-size: 12px; font-weight: 600; color: #6b7280; white-space: nowrap; bac
 .inc:last-child { margin-bottom: 0; }
 .tag { display: inline-flex; align-items: center; font-size: 12px; padding: 1px 6px; border: 1px solid #e5e7eb; border-radius: 4px; background: #f9fafb; white-space: nowrap; }
 .tag.write { border-color: #fde68a; background: #fffbeb; color: #92400e; }
+.tag.added { border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
+.tag.stale { border-color: #fecaca; background: #fef2f2; color: #b91c1c; }
+.probe-meta { display: flex; align-items: center; gap: 4px; margin-top: 6px; font-size: 12px; }
+.probe-meta.ok { color: #047857; }
+.probe-meta.warn { color: #b45309; }
+.probe-meta.bad { color: #b91c1c; }
+.probe-diff { margin-top: 6px; padding-top: 6px; border-top: 1px dashed #e5e7eb; }
+.probe-diff .label { font-size: 12px; color: #374151; margin-bottom: 4px; }
+details.probe-json { margin-top: 6px; font-size: 12px; }
+details.probe-json summary { cursor: pointer; color: #2563eb; user-select: none; }
 button, select, input { font: inherit; }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; color: #111827; cursor: pointer; }
 .btn:hover { background: #f9fafb; }
+.btn.compact { padding: 3px 8px; font-size: 12px; white-space: nowrap; }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
 .btn.icon { padding: 5px; }
 .btn.danger { color: #b91c1c; border-color: #fecaca; }
 .btn.danger:hover { background: #fef2f2; }
@@ -208,18 +233,71 @@ function toolTag(name: string, write: boolean): string {
   return `<span class="tag${write ? " write" : ""}">${escapeHtml(name)}${write ? " · 写" : ""}</span>`;
 }
 
+function addedToolTag(name: string, write: boolean): string {
+  return `<span class="tag added" title="上游已提供，但尚未加入白名单">+ ${escapeHtml(name)}${write ? " · 写" : ""}</span>`;
+}
+
+function staleToolTag(name: string, write: boolean): string {
+  return `<span class="tag stale" title="白名单已配置，但上游当前未返回该工具">${escapeHtml(name)}${write ? " · 写" : ""} · 上游已移除</span>`;
+}
+
 function serverToolsCell(row: ServerRow): string {
   const writeSet = new Set(row.writeTools);
+  const probe = row.probe;
+  const upstreamSet = probe?.ok ? new Set(probe.upstreamTools) : null;
+
+  let baseHtml: string;
   if (row.allowedTools === null) {
-    const extra = row.writeTools.length
-      ? `<div class="tools">${row.writeTools.map((tool) => toolTag(tool, true)).join("")}</div>`
-      : "";
-    return `<span class="muted">未配置工具白名单</span>${extra}`;
+    if (probe?.ok) {
+      const liveTags = probe.upstreamTools.length
+        ? `<div class="tools" style="margin-top:4px">${probe.upstreamTools.map((tool) => toolTag(tool, writeSet.has(tool))).join("")}</div>`
+        : "";
+      baseHtml = `<span class="muted">未配置工具白名单（全量放行）</span>${liveTags}`;
+    } else {
+      const extra = row.writeTools.length
+        ? `<div class="tools">${row.writeTools.map((tool) => toolTag(tool, true)).join("")}</div>`
+        : "";
+      baseHtml = `<span class="muted">未配置工具白名单</span>${extra}`;
+    }
+  } else if (row.allowedTools.length === 0) {
+    baseHtml = `<span class="muted">白名单为空</span>`;
+  } else {
+    baseHtml = `<div class="tools">${row.allowedTools
+      .map((tool) => {
+        const isStale = upstreamSet !== null && !upstreamSet.has(tool);
+        return isStale ? staleToolTag(tool, writeSet.has(tool)) : toolTag(tool, writeSet.has(tool));
+      })
+      .join("")}</div>`;
   }
-  if (row.allowedTools.length === 0) {
-    return `<span class="muted">白名单为空</span>`;
+
+  if (!probe) return baseHtml;
+  if (!probe.ok) {
+    return `${baseHtml}<div class="probe-meta bad">${icon(CircleAlert, 13)}<span>探测失败：${escapeHtml(probe.error ?? "上游不可用")} · ${escapeHtml(formatTime(probe.at))}</span></div>`;
   }
-  return `<div class="tools">${row.allowedTools.map((tool) => toolTag(tool, writeSet.has(tool))).join("")}</div>`;
+  if (row.allowedTools === null) {
+    return `${baseHtml}<div class="probe-meta ok">${icon(CircleCheck, 13)}<span>实时探测共 ${probe.upstreamTools.length} 个工具 · ${probe.durationMs}ms · ${escapeHtml(formatTime(probe.at))}</span></div>`;
+  }
+
+  const allowedSet = new Set(row.allowedTools);
+  const unlisted = probe.upstreamTools.filter((tool) => !allowedSet.has(tool));
+  const stale = row.allowedTools.filter((tool) => !upstreamSet!.has(tool));
+
+  if (!unlisted.length && !stale.length) {
+    return `${baseHtml}<div class="probe-meta ok">${icon(CircleCheck, 13)}<span>已与上游同步（共 ${probe.upstreamTools.length} 个工具 · ${probe.durationMs}ms · ${escapeHtml(formatTime(probe.at))}）</span></div>`;
+  }
+
+  const summaryParts: string[] = [];
+  if (unlisted.length) summaryParts.push(`新增未放行 ${unlisted.length} 个`);
+  if (stale.length) summaryParts.push(`上游已移除 ${stale.length} 个`);
+  const meta = `<div class="probe-meta warn">${icon(CircleAlert, 13)}<span>上游共 ${probe.upstreamTools.length} 个工具（${summaryParts.join("，")} · ${probe.durationMs}ms · ${escapeHtml(formatTime(probe.at))}）</span></div>`;
+  const diff = unlisted.length
+    ? `<div class="probe-diff"><div class="label">未放行的新工具：</div><div class="tools">${unlisted.map((tool) => addedToolTag(tool, writeSet.has(tool))).join("")}</div></div>`
+    : "";
+  const partialLine = unlisted.length && unlisted.length < probe.upstreamTools.length
+    ? `<div class="small muted" style="margin-top:4px">仅未放行项：</div><code class="secret-url">${escapeHtml(JSON.stringify(unlisted))}</code><div class="small muted" style="margin-top:4px">全量上游白名单：</div>`
+    : "";
+  const snippet = `<details class="probe-json"><summary>查看同步后的 allowedTools 配置</summary>${partialLine}<code class="secret-url">${escapeHtml(`"allowedTools": ${JSON.stringify(probe.upstreamTools)}`)}</code></details>`;
+  return `${baseHtml}${meta}${diff}${snippet}`;
 }
 
 function bundleToolsCell(row: BundleRow): string {
@@ -227,8 +305,14 @@ function bundleToolsCell(row: BundleRow): string {
   return row.includes
     .map((item) => {
       const writeSet = new Set(item.writeTools);
+      const upstreamSet = item.upstreamTools ? new Set(item.upstreamTools) : null;
       const tags = item.tools
-        .map((tool) => toolTag(item.prefix + tool, writeSet.has(tool)))
+        .map((tool) => {
+          const isStale = upstreamSet !== null && !upstreamSet.has(tool);
+          return isStale
+            ? staleToolTag(item.prefix + tool, writeSet.has(tool))
+            : toolTag(item.prefix + tool, writeSet.has(tool));
+        })
         .join("");
       return `<div class="inc"><span class="slug">${escapeHtml(item.server)}</span>${tags}</div>`;
     })
@@ -269,7 +353,19 @@ ${button}
 </form>`;
 }
 
+function probeForm(csrf: string, slug: string, label: string, enabled: boolean): string {
+  const btn = `<button class="btn compact" type="submit" title="${escapeHtml(enabled ? label : "配置中已禁用，无法探测")}" aria-label="${escapeHtml(label)}"${enabled ? "" : " disabled"}>${icon(RefreshCw, 13)}<span>${escapeHtml(label)}</span></button>`;
+  if (!enabled) return btn;
+  return `<form class="inline" method="post" action="/admin/probe">
+<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+<input type="hidden" name="slug" value="${escapeHtml(slug)}">
+${btn}
+</form>`;
+}
+
 function serversSection(data: DashboardData): string {
+  const hasProbeable = data.servers.some((s) => s.configEnabled);
+  const probeAll = hasProbeable ? probeForm(data.csrf, "*", "探测全部工具", true) : "";
   const rows = data.servers.length
     ? data.servers
         .map(
@@ -279,13 +375,14 @@ function serversSection(data: DashboardData): string {
 <td>${switchForm(data.csrf, row.slug, "write", row.writable, row.configEnabled)}</td>
 <td>${serverToolsCell(row)}</td>
 <td>${statusCell(row.status)}</td>
+<td>${probeForm(data.csrf, row.slug, "探测工具", row.configEnabled)}</td>
 </tr>`,
         )
         .join("")
-    : `<tr><td colspan="5" class="empty">暂无服务</td></tr>`;
-  return `<h2>${icon(Server, 16)}<span>服务</span><span class="count">${data.servers.length}</span></h2>
+    : `<tr><td colspan="6" class="empty">暂无服务</td></tr>`;
+  return `<div class="sec-head"><h2>${icon(Server, 16)}<span>服务</span><span class="count">${data.servers.length}</span></h2>${probeAll}</div>
 <div class="table-wrap"><table>
-<thead><tr><th>服务</th><th>启用</th><th>写操作</th><th>工具白名单</th><th>最近状态</th></tr></thead>
+<thead><tr><th>服务</th><th>启用</th><th>写操作</th><th>工具白名单</th><th>最近状态</th><th>操作</th></tr></thead>
 <tbody>${rows}</tbody>
 </table></div>`;
 }

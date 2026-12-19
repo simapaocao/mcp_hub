@@ -2,21 +2,26 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { GatewayOptions, GrantSummary, Policy, Principal, TeamEndpointSummary } from "../shared/types";
+import type { GatewayOptions, GrantSummary, Policy, Principal, ServerConfig, TeamEndpointSummary } from "../shared/types";
 import {
   renderDashboard,
   renderLoginPage,
   type BundleRow,
   type CreatedTeamEndpoint,
   type DashboardData,
+  type ProbeInfo,
   type ServerRow,
   type StatusInfo,
 } from "./admin-ui";
+import { createProxy } from "./proxy-http";
+import { probeUpstreamTools, UpstreamError } from "./virtual-upstream";
 
 export interface AdminOAuth {
   listGrants(): GrantSummary[];
   revokeGrant(id: string): boolean;
 }
+
+export type AdminProber = (slug: string, signal?: AbortSignal) => Promise<string[]>;
 
 export interface Admin extends Policy {
   handle(req: Request): Promise<Response>;
@@ -46,6 +51,7 @@ interface Session {
   expiresAt: number;
   csrf: string;
   createdEndpoint?: CreatedTeamEndpoint;
+  notice?: string;
 }
 
 interface SwitchRow {
@@ -168,7 +174,23 @@ function plain(status: number, message: string, extra: Record<string, string> = 
   });
 }
 
-export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
+function probeErrorText(cause: unknown, config: ServerConfig, options: GatewayOptions): string {
+  if (config.location === "bridge" && (!options.bridgeUrl || !options.bridgeToken?.trim())) {
+    return "未配置 Bridge 连接";
+  }
+  const name = (cause as { name?: unknown })?.name;
+  if (name === "TimeoutError" || name === "AbortError") {
+    return "探测超时";
+  }
+  if (cause instanceof UpstreamError) {
+    if (cause.status === 404) return "上游返回 HTTP 404";
+    if (cause.status === 502) return "上游协议响应无效 (HTTP 502)";
+    if (cause.status === 503) return "上游不可达或连接失败 (HTTP 503)";
+  }
+  return "上游探测失败";
+}
+
+export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?: AdminProber): Admin {
   if (typeof options.adminPassword !== "string" || !options.adminPassword.trim()) {
     throw new Error("HUB_ADMIN_PASSWORD is required");
   }
@@ -263,9 +285,17 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
   let auditRows = countRow?.n ?? 0;
 
   const sessions = new Map<string, Session>();
+  const probes = new Map<string, ProbeInfo>();
+  let fallbackProxy: ReturnType<typeof createProxy> | undefined;
   let closed = false;
   let failureCount = 0;
   let failureWindow = 0;
+
+  const executeProbe: AdminProber = prober ?? ((slug, signal) => {
+    if (closed) throw new UpstreamError(503);
+    fallbackProxy ??= createProxy(options);
+    return probeUpstreamTools(options, fallbackProxy, slug, signal);
+  });
 
   function findConfig(slug: string): { config: { enabled?: boolean; allowedTools?: string[] } } | null {
     if (typeof slug !== "string" || !slug) return null;
@@ -445,6 +475,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
       allowedTools: config.allowedTools ? [...config.allowedTools] : null,
       writeTools: config.writeTools ? [...config.writeTools] : [],
       status: statuses.get(slug),
+      probe: probes.get(slug),
     }));
     const bundles: BundleRow[] = Object.entries(registry.bundles).map(([slug, config]) => ({
       slug,
@@ -454,11 +485,13 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
       writable: canWrite(slug),
       includes: config.include.map((item) => {
         const source = Object.hasOwn(registry.servers, item.server) ? registry.servers[item.server] : undefined;
+        const sourceProbe = probes.get(item.server);
         return {
           server: item.server,
           prefix: item.prefix,
           tools: [...item.tools],
           writeTools: source?.writeTools ? [...source.writeTools] : [],
+          upstreamTools: sourceProbe?.ok ? [...sourceProbe.upstreamTools] : undefined,
         };
       }),
       status: statuses.get(slug),
@@ -469,8 +502,13 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     } catch {
       grants = [];
     }
-    const createdTeamEndpoint = req.method.toUpperCase() === "HEAD" ? undefined : session.createdEndpoint;
-    if (req.method.toUpperCase() !== "HEAD") session.createdEndpoint = undefined;
+    const isHead = req.method.toUpperCase() === "HEAD";
+    const createdTeamEndpoint = isHead ? undefined : session.createdEndpoint;
+    const notice = isHead ? undefined : session.notice;
+    if (!isHead) {
+      session.createdEndpoint = undefined;
+      session.notice = undefined;
+    }
     const data: DashboardData = {
       csrf: session.csrf,
       servers,
@@ -478,6 +516,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
       grants,
       teamEndpoints: listTeamEndpoints(),
       createdTeamEndpoint,
+      notice,
     };
     return html(200, renderDashboard(data));
   }
@@ -621,6 +660,112 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     return redirect("/admin");
   }
 
+  async function probeOne(slug: string, config: ServerConfig, signal: AbortSignal): Promise<ProbeInfo> {
+    const started = Date.now();
+    try {
+      const upstreamTools = await executeProbe(slug, signal);
+      const info: ProbeInfo = {
+        ok: true,
+        at: Date.now(),
+        durationMs: Math.max(0, Date.now() - started),
+        upstreamTools,
+      };
+      if (!closed) probes.set(slug, info);
+      return info;
+    } catch (cause) {
+      if (signal.aborted) throw cause;
+      const info: ProbeInfo = {
+        ok: false,
+        at: Date.now(),
+        durationMs: Math.max(0, Date.now() - started),
+        upstreamTools: [],
+        error: probeErrorText(cause, config, options),
+      };
+      if (!closed) probes.set(slug, info);
+      return info;
+    }
+  }
+
+  function hasToolDiff(config: ServerConfig, info: ProbeInfo): { unlisted: number; stale: number } {
+    if (!info.ok || !config.allowedTools) return { unlisted: 0, stale: 0 };
+    const allowedSet = new Set(config.allowedTools);
+    const upstreamSet = new Set(info.upstreamTools);
+    const unlisted = info.upstreamTools.filter((t) => !allowedSet.has(t)).length;
+    const stale = config.allowedTools.filter((t) => !upstreamSet.has(t)).length;
+    return { unlisted, stale };
+  }
+
+  async function probeTools(req: Request, session: Session, form: URLSearchParams): Promise<Response> {
+    if ([...form.keys()].some((key) => key !== "csrf" && key !== "slug")) {
+      return plain(400, "无效的操作表单");
+    }
+    if (!safeEqual(form.get("csrf") ?? "", session.csrf)) return plain(403, "CSRF 校验失败");
+    const slug = form.get("slug") ?? "";
+    const registry = options.registry();
+    for (const key of probes.keys()) {
+      if (!Object.hasOwn(registry.servers, key)) probes.delete(key);
+    }
+
+    if (slug === "*") {
+      const entries = Object.entries(registry.servers).filter(([, cfg]) => cfg.enabled !== false);
+      if (!entries.length) {
+        session.notice = "当前没有可探测的启用服务";
+        return redirect("/admin");
+      }
+      const results: Array<[ServerConfig, ProbeInfo]> = [];
+      let cursor = 0;
+      const workerCount = Math.min(entries.length, 6);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < entries.length) {
+            const index = cursor++;
+            const [s, cfg] = entries[index]!;
+            const info = await probeOne(s, cfg, req.signal);
+            results.push([cfg, info]);
+          }
+        }),
+      );
+      let okCount = 0;
+      let diffCount = 0;
+      for (const [cfg, info] of results) {
+        if (info.ok) {
+          okCount += 1;
+          const diff = hasToolDiff(cfg, info);
+          if (diff.unlisted > 0 || diff.stale > 0) diffCount += 1;
+        }
+      }
+      const failCount = results.length - okCount;
+      const parts = [`成功 ${okCount} 个`];
+      if (failCount > 0) parts.push(`失败 ${failCount} 个`);
+      if (okCount > 0) parts.push(diffCount > 0 ? `${diffCount} 个服务存在白名单差异` : "白名单均已同步");
+      session.notice = `已完成 ${results.length} 个服务的工具探测（${parts.join("，")}）`;
+      return redirect("/admin");
+    }
+
+    if (!SLUG.test(slug)) return plain(400, "无效的服务标识");
+    const server = Object.hasOwn(registry.servers, slug) ? registry.servers[slug] : undefined;
+    if (!server) return plain(404, "未知的服务");
+    if (server.enabled === false) return plain(409, "配置中已禁用，无法探测");
+
+    const info = await probeOne(slug, server, req.signal);
+    if (!info.ok) {
+      session.notice = `探测 ${slug} 失败：${info.error}`;
+    } else if (!server.allowedTools) {
+      session.notice = `已完成 ${slug} 工具探测：上游共 ${info.upstreamTools.length} 个工具（全量放行）`;
+    } else {
+      const diff = hasToolDiff(server, info);
+      if (!diff.unlisted && !diff.stale) {
+        session.notice = `已完成 ${slug} 工具探测：上游共 ${info.upstreamTools.length} 个工具，与当前白名单完全一致`;
+      } else {
+        const parts: string[] = [];
+        if (diff.unlisted) parts.push(`新增未放行 ${diff.unlisted} 个`);
+        if (diff.stale) parts.push(`上游已移除 ${diff.stale} 个`);
+        session.notice = `已完成 ${slug} 工具探测：上游共 ${info.upstreamTools.length} 个工具（${parts.join("，")}）`;
+      }
+    }
+    return redirect("/admin");
+  }
+
   async function handle(req: Request): Promise<Response> {
     if (closed) return plain(503, "管理后台不可用");
     let url: URL;
@@ -646,7 +791,8 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
       path === "/admin/toggle" ||
       path === "/admin/revoke" ||
       path === "/admin/team-create" ||
-      path === "/admin/team-revoke"
+      path === "/admin/team-revoke" ||
+      path === "/admin/probe"
     ) {
       const session = sessionOf(req);
       if (!session) return plain(401, "未登录");
@@ -655,7 +801,8 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
       if (path === "/admin/toggle") return toggleSwitch(session, form);
       if (path === "/admin/revoke") return revokeGrant(session, form);
       if (path === "/admin/team-create") return createTeamEndpoint(session, form);
-      return revokeTeamEndpoint(session, form);
+      if (path === "/admin/team-revoke") return revokeTeamEndpoint(session, form);
+      return probeTools(req, session, form);
     }
     return plain(404, "Not Found");
   }
@@ -664,6 +811,8 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth): Admin {
     if (closed) return;
     closed = true;
     sessions.clear();
+    probes.clear();
+    fallbackProxy?.close();
     db.close();
   }
 
