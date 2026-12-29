@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAdmin, type Admin, type AdminOAuth, type AdminProber } from "../src/gateway/admin";
+import { createEndpointProbe, type EndpointProbe } from "../src/gateway/endpoint-probe";
+import { createGateway } from "../src/gateway/server";
 import { UpstreamError } from "../src/gateway/virtual-upstream";
 import type { GatewayOptions, GrantSummary, Registry } from "../src/shared/types";
 
@@ -107,7 +109,11 @@ interface Fixture {
   oauth: AdminOAuth;
 }
 
-function makeFixture(overrides: Partial<GatewayOptions> = {}, prober?: AdminProber): Fixture {
+const bothReady: EndpointProbe = async () => ({
+  subdomain: { oauth: "ok", team: "ok" }, path: { oauth: "ok", team: "ok" },
+});
+
+function makeFixture(overrides: Partial<GatewayOptions> = {}, prober?: AdminProber, endpointProbe?: EndpointProbe): Fixture {
   const registry = makeRegistry();
   const grants: GrantSummary[] = [
     { id: "grant-1", clientId: "client<1>", resource: "https://hub.example/mcp/xhs", scopes: ["mcp:read", "mcp:write"] },
@@ -130,12 +136,12 @@ function makeFixture(overrides: Partial<GatewayOptions> = {}, prober?: AdminProb
     registry: () => registry,
     ...overrides,
   };
-  const admin = createAdmin(options, oauth, prober);
+  const admin = createAdmin(options, oauth, prober, endpointProbe);
   return { admin, registry, grants, revoked, oauth };
 }
 
 async function login(admin: Admin, origin = HTTPS_ORIGIN, password = "correct horse battery staple") {
-  const prefix = origin === HTTPS_ORIGIN ? "__Host-" : "";
+  const prefix = new URL(origin).protocol === "https:" ? "__Host-" : "";
   const page = await admin.handle(request(origin, "/admin"));
   expect(page.status).toBe(200);
   const html = await page.text();
@@ -594,6 +600,391 @@ describe("policy switches", () => {
   });
 });
 
+async function endpointSession(admin: Admin, origin = HTTPS_ORIGIN) {
+  const s = await session(admin, origin);
+  const post = (path: string, fields: Record<string, string>, source = origin) => admin.handle(request(origin, path, {
+    method: "POST", headers: { ...FORM_HEADERS, Origin: source, Cookie: s.cookie }, body: form({ csrf: s.csrf, ...fields }),
+  }));
+  const read = async () => (await admin.handle(request(origin, "/admin", { headers: { Cookie: s.cookie } }))).text();
+  const toggle = (slug: string, kind: string, value: string) => post("/admin/toggle", { slug, switch: kind, value });
+  const head = () => admin.handle(request(origin, "/admin", { method: "HEAD", headers: { Cookie: s.cookie } }));
+  return { html: s.html, post, read, head, toggle };
+}
+
+describe("admin endpoint readiness", () => {
+  test("checks and rechecks the sibling with the actual five read and ten gated write tools", async () => {
+    const publicOrigin = "https://mcp.hub.example:8443";
+    const sibling = "https://mcp-suite.hub.example:8443";
+    const registry = makeRegistry();
+    const tools = Array.from({ length: 15 }, (_, i) => `action${i}`);
+    const source = registry.servers.paper!;
+    source.allowedTools = tools;
+    source.writeTools = tools.slice(5);
+    registry.bundles.suite = { label: "Suite", include: [{ server: "paper", prefix: "", tools }] };
+    const options = { publicOrigin, registry: () => registry };
+    const gateway = createGateway({ ...options, dbPath: ":memory:", adminPassword: "synthetic" });
+    let wrongIssuer = false;
+    let checks = 0;
+    const probe = createEndpointProbe(async req => {
+      const url = new URL(req.url);
+      if (url.origin === sibling && url.pathname === "/.well-known/oauth-authorization-server") {
+        checks++;
+        if (wrongIssuer) return Response.json({ issuer: publicOrigin });
+      }
+      return gateway.fetch(req);
+    });
+    const { admin } = makeFixture(options, async () => tools, probe);
+    try {
+      const s = await endpointSession(admin, publicOrigin);
+      await s.post("/admin/endpoint-check", { slug: "suite" });
+      const preview = await s.read();
+      expect(preview.includes("发现 5 个可用工具")).toBe(true);
+      expect(preview.includes(`${sibling}/mcp`)).toBe(true);
+      expect(preview.includes("suite.mcp.hub.example") || preview.includes("/s/")).toBe(false);
+      expect(checks).toBe(1);
+      wrongIssuer = true;
+      await s.post("/admin/team-create", { slug: "suite" });
+      const changed = await s.read();
+      expect(checks).toBe(2);
+      expect(changed.includes("授权服务器元数据") && !changed.includes(sibling)).toBe(true);
+      expect(changed.includes(`${publicOrigin}/mcp/suite/s/`)).toBe(true);
+      expect(admin.listTeamEndpoints()[0]?.scopes).toEqual(["mcp:read"]);
+
+      wrongIssuer = false;
+      const write = { slug: "suite", access: "write" };
+      await s.post("/admin/team-create", write);
+      expect((await s.read()).includes("写开关已关闭")).toBe(true);
+      await s.toggle("suite", "write", "on");
+      await s.post("/admin/team-create", write);
+      expect((await s.read()).includes("来源服务的写开关已关闭")).toBe(true);
+      expect(admin.listTeamEndpoints()).toHaveLength(1);
+      await s.toggle("paper", "write", "on");
+      await s.post("/admin/endpoint-check", { slug: "suite" });
+      expect((await s.read()).includes("发现 15 个可用工具")).toBe(true);
+      await s.post("/admin/team-create", write);
+      const full = await s.read();
+      expect(full.includes("发现 15 个可用工具") && full.includes(`${sibling}/mcp/s/`)).toBe(true);
+      expect(full.includes("suite.mcp.hub.example")).toBe(false);
+      expect(admin.listTeamEndpoints()).toHaveLength(1);
+      expect(admin.listTeamEndpoints()[0]?.scopes).toEqual(["mcp:read", "mcp:write"]);
+      expect((await s.read()).includes("/s/")).toBe(false);
+    } finally {
+      admin.close();
+      gateway.close();
+    }
+  });
+
+  test("reports the sibling length limit but still checks and issues the verified path", async () => {
+    const publicOrigin = "https://mcp.hub.example";
+    const registry = makeRegistry();
+    const options = { publicOrigin, registry: () => registry };
+    const gateway = createGateway({ ...options, dbPath: ":memory:", adminPassword: "synthetic" });
+    let otherHosts = 0;
+    const probe = createEndpointProbe(req => {
+      if (new URL(req.url).origin !== publicOrigin) otherHosts++;
+      return gateway.fetch(req);
+    });
+    const { admin } = makeFixture(options, async () => ["search"], probe);
+    try {
+      const s = await endpointSession(admin, publicOrigin);
+      for (const size of [60, 61, 62, 63]) {
+        const slug = "n".repeat(size);
+        registry.servers[slug] = registry.servers.limited!;
+        await s.post("/admin/team-create", { slug });
+        const result = await s.read();
+        expect(result.includes("长度限制") && result.includes("59")).toBe(true);
+        expect(result.includes(`${publicOrigin}/mcp/${slug}/s/`)).toBe(true);
+        expect(result.includes(`mcp-${slug}.`) || result.includes(`${slug}.mcp.`)).toBe(false);
+      }
+      expect(otherHosts).toBe(0);
+    } finally {
+      admin.close();
+      gateway.close();
+    }
+  });
+
+  test("only the special, non-credential POST gets a resource-bound, empty 404 marker", async () => {
+    const probe = `pr_${"a".repeat(20)}`;
+    const valid = `${probe}x`;
+    const gateway = createGateway({
+      registry: makeRegistry, publicOrigin: HTTPS_ORIGIN, dbPath: ":memory:", adminPassword: "synthetic",
+      teamEndpoints: [{ slug: "xhs", token: valid }],
+    });
+    const markers = new Set<string>();
+    try {
+      for (const resource of ["https://xhs.hub.example/mcp", `${HTTPS_ORIGIN}/mcp/xhs`]) {
+        const send = (method: string, suffix: string, headers?: HeadersInit) =>
+          gateway.fetch(new Request(`${resource}/s/${suffix}`, { method, headers }));
+        const result = await send("POST", probe);
+        expect(result.status).toBe(404);
+        expect((await result.text()).length).toBe(0);
+        const marker = result.headers.get("X-MCP-Team-Probe") ?? "";
+        expect(marker.length > 0 && !marker.includes(probe)).toBe(true);
+        expect(result.headers.get("cache-control") === "no-store").toBe(true);
+        markers.add(marker);
+        for (const method of ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]) {
+          const response = await send(method, probe);
+          expect(response.status).toBe(404);
+          expect(response.headers.has("X-MCP-Team-Probe")).toBe(false);
+        }
+        for (const invalid of ["x".repeat(23), `${probe}y`, "z".repeat(32)]) {
+          const response = await send("POST", invalid);
+          expect(response.status).toBe(404);
+          expect(response.headers.has("X-MCP-Team-Probe")).toBe(false);
+        }
+        expect((await send("POST", probe, { Origin: "https://other.invalid" })).status).toBe(403);
+        expect((await send("POST", probe, { Host: "other.invalid" })).status).toBe(400);
+        // A valid static credential reaches the original media type check, never the probe branch.
+        const actual = await send("POST", valid, { "X-MCP-Team-Probe": "test" });
+        expect(actual.status).toBe(415);
+        expect(actual.headers.has("X-MCP-Team-Probe")).toBe(false);
+      }
+      expect(markers.size).toBe(2);
+    } finally { gateway.close(); }
+  });
+
+  for (const stage of ["oauth-protected-resource", "oauth-authorization-server"]) {
+    test(`checks selected scopes against ${stage} without raising the default challenge`, async () => {
+      const gateway = createGateway({
+        registry: makeRegistry, publicOrigin: HTTPS_ORIGIN, dbPath: ":memory:", adminPassword: "synthetic",
+      });
+      const probe = createEndpointProbe(async req => {
+        const response = await gateway.fetch(req);
+        const url = new URL(req.url);
+        if (url.hostname !== "xhs.hub.example" || !url.pathname.includes(stage)) return response;
+        const metadata = await response.json() as Record<string, unknown>;
+        return Response.json({ ...metadata, scopes_supported: ["mcp:read"] });
+      });
+      const { admin, registry } = makeFixture({}, async () => ["read", "search", "publish"], probe);
+      try {
+        registry.servers.xhs!.allowedTools!.push("publish");
+        const s = await endpointSession(admin);
+        await s.toggle("xhs", "write", "on");
+        await s.post("/admin/endpoint-check", { slug: "xhs", access: "read" });
+        expect((await s.read()).match(/<code class="oauth-url">/g)?.length).toBe(2);
+        await s.post("/admin/team-create", { slug: "xhs", access: "write" });
+        const result = await s.read();
+        expect(result.includes("权限范围不匹配")).toBe(true);
+        expect(result.includes("https://xhs.hub.example")).toBe(false);
+        expect(result.includes("https://hub.example/mcp/xhs/s/")).toBe(true);
+        expect(result.includes("独立子域与主域路径默认请求完整权限")).toBe(true);
+        expect(admin.listTeamEndpoints()[0]?.scopes).toEqual(["mcp:read", "mcp:write"]);
+      } finally {
+        admin.close();
+        gateway.close();
+      }
+    });
+  }
+
+  test("only checks the requested target after origin, session, CSRF and switch validation", async () => {
+    const checked: string[] = [];
+    const probed: string[] = [];
+    const { admin } = makeFixture({}, async slug => {
+      probed.push(slug);
+      return ["search", "publish", "extra"];
+    }, async (...args) => {
+      checked.push(args[0] === HTTPS_ORIGIN && args.length === 4 && args[3] === "read" ? args[1] : "invalid");
+      return bothReady(...args);
+    });
+    try {
+      const s = await endpointSession(admin);
+      expect(s.html.includes("action=\"/admin/endpoint-check\"")).toBe(true);
+      expect(s.html.includes("formaction=\"/admin/team-create\"")).toBe(true);
+      for (const path of ["/admin/endpoint-check", "/admin/team-create"]) {
+        expect((await admin.handle(request(HTTPS_ORIGIN, path, { method: "POST", headers: { Origin: HTTPS_ORIGIN } }))).status).toBe(401);
+        expect((await s.post(path, { slug: "xhs", csrf: "wrong" })).status).toBe(403);
+        expect((await s.post(path, { slug: "xhs" }, HTTP_ORIGIN)).status).toBe(403);
+        expect((await s.post(path, { slug: "xhs", url: "invalid" })).status).toBe(400);
+        expect((await s.post(path, { slug: "xhs.invalid" })).status).toBe(400);
+        expect((await s.post(path, { slug: "removed" })).status).toBe(404);
+        expect((await s.post(path, { slug: "disabled" })).status).toBe(409);
+      }
+      await s.toggle("xhs", "enabled", "off");
+      expect((await s.read()).includes("<option value=\"xhs\"")).toBe(false);
+      expect((await s.post("/admin/team-create", { slug: "xhs" })).status).toBe(409);
+      await s.post("/admin/team-create", { slug: "legacy" });
+      expect((await s.read()).includes("来源服务不可用或已禁用")).toBe(true);
+      expect(checked.length + probed.length).toBe(0);
+      expect((await s.post("/admin/endpoint-check", { slug: "research", label: "<lab>" })).status).toBe(303);
+      expect(checked).toEqual(["research"]);
+      expect(probed).toEqual(["paper", "limited"]);
+      const html = await s.read();
+      expect(html.includes("发现 2 个可用工具")).toBe(true);
+      expect(html.includes("value=\"research\" selected")).toBe(true);
+      expect(html.includes("value=\"&lt;lab&gt;\"")).toBe(true);
+      expect(html.includes("/s/")).toBe(false);
+      expect(html.indexOf("https://research.hub.example/mcp") < html.indexOf("https://hub.example/mcp/research")).toBe(true);
+      expect(html.match(/<code class="oauth-url">/g)?.length).toBe(2);
+      expect(admin.listTeamEndpoints()).toHaveLength(0);
+      await s.read();
+      expect(checked).toHaveLength(1);
+    } finally { admin.close(); }
+  });
+
+  test("rechecks on create and keeps only independently verified URLs", async () => {
+    let count = 0;
+    const { admin } = makeFixture({}, async () => ["read", "search"], async (...args) => {
+      switch (++count) {
+        case 1: return bothReady(...args);
+        case 2: return { subdomain: { oauth: "dns", team: "dns" }, path: { oauth: "ok", team: "ok" } };
+        case 3: return { subdomain: { oauth: "ok", team: "ok" }, path: { oauth: "ok", team: "team" } };
+        case 4: return { subdomain: { oauth: "tls", team: "ok" }, path: { oauth: "ok", team: "team" } };
+        default: throw new Error("untrusted-response");
+      }
+    });
+    try {
+      const s = await endpointSession(admin);
+      const create = () => s.post("/admin/team-create", { slug: "xhs" });
+      await s.post("/admin/endpoint-check", { slug: "xhs" });
+      await s.read();
+      await create();
+      const pathOnly = await s.read();
+      expect(pathOnly.includes("DNS 解析失败")).toBe(true);
+      expect(pathOnly.includes("xhs.hub.example")).toBe(false);
+      expect(pathOnly.includes("https://hub.example/mcp/xhs/s/")).toBe(true);
+      expect(pathOnly.match(/<code class="secret-url">/g)?.length).toBe(1);
+      expect(admin.listTeamEndpoints()[0]?.scopes).toEqual(["mcp:read"]);
+      await create();
+      const subOnly = await s.read();
+      expect(subOnly.includes("https://xhs.hub.example/mcp/s/")).toBe(true);
+      expect(subOnly.includes("https://hub.example/mcp/xhs/s/")).toBe(false);
+      expect(subOnly.match(/<code class="oauth-url">/g)?.length).toBe(2);
+      await create();
+      const oauthOnly = await s.read();
+      expect(oauthOnly.includes("TLS 证书")).toBe(true);
+      expect(oauthOnly.includes("Team 密钥路由未通过")).toBe(true);
+      expect(oauthOnly.match(/<code class="oauth-url">/g)?.length).toBe(1);
+      expect(oauthOnly.includes("/s/")).toBe(false);
+      await create();
+      const failed = await s.read();
+      expect(failed.includes("网络连接失败")).toBe(true);
+      expect(/untrusted-response|class="(?:secret|oauth)-url"/.test(failed)).toBe(false);
+      expect(admin.listTeamEndpoints()).toHaveLength(1);
+      expect(count).toBe(5);
+    } finally { admin.close(); }
+  });
+
+  test("enforces actual tool availability, bundle source switches and access requested explicitly", async () => {
+    let tools = ["read", "search", "publish"];
+    const { admin } = makeFixture({}, async () => {
+      if (!tools.length) throw new Error("private-upstream");
+      return tools;
+    }, bothReady);
+    try {
+      const s = await endpointSession(admin);
+      const failed = async (slug: string, reason: string, access = "write") => {
+        await s.post("/admin/team-create", { slug, access });
+        const html = await s.read();
+        expect(html.includes(reason)).toBe(true);
+        expect(/private-upstream|class="(?:secret|oauth)-url"/.test(html)).toBe(false);
+        expect(admin.listTeamEndpoints()).toHaveLength(0);
+      };
+      await failed("xhs", "写开关已关闭");
+      await s.toggle("xhs", "write", "on");
+      await failed("xhs", "未发现可用的写工具");
+      await s.toggle("research", "write", "on");
+      await failed("research", "来源服务的写开关已关闭");
+      tools = ["publish"];
+      await failed("paper", "当前权限下没有可用工具", "read");
+      await failed("xhs", "上游缺少已配置的工具", "read");
+      tools = [];
+      await failed("xhs", "上游探测失败", "read");
+      tools = ["search", "publish"];
+      await s.toggle("paper", "write", "on");
+      await s.post("/admin/team-create", { slug: "research", access: "write" });
+      expect((await s.read()).includes("发现 3 个可用工具")).toBe(true);
+      expect(admin.listTeamEndpoints()[0]?.scopes).toEqual(["mcp:read", "mcp:write"]);
+    } finally { admin.close(); }
+  });
+
+  test("does not probe or mint for plaintext HTTP", async () => {
+    let runs = 0;
+    const { admin } = makeFixture({ publicOrigin: HTTP_ORIGIN }, async () => { runs++; return []; }, async (...args) => {
+      runs++;
+      return bothReady(...args);
+    });
+    try {
+      const s = await endpointSession(admin, HTTP_ORIGIN);
+      await s.post("/admin/team-create", { slug: "xhs" });
+      expect((await s.read()).includes("必须使用 HTTPS")).toBe(true);
+      expect(runs).toBe(0);
+      expect(admin.listTeamEndpoints()).toHaveLength(0);
+    } finally { admin.close(); }
+  });
+
+  test("expires unclaimed results without blocking a fresh check or leaking a stale URL", async () => {
+    const { admin } = makeFixture({}, async () => ["read", "search"], bothReady);
+    try {
+      const s = await endpointSession(admin);
+      for (const path of ["/admin/endpoint-check", "/admin/team-create"]) {
+        expect((await s.post(path, { slug: "xhs" })).status).toBe(303);
+        expect((await (await s.head()).text()).includes("/s/")).toBe(false);
+        setSystemTime(Date.now() + 61_000);
+        expect((await (await s.head()).text()).includes("/s/")).toBe(false);
+        const html = await s.read();
+        expect(html.includes("已过期")).toBe(true);
+        expect(/class="(?:secret|oauth)-url"/.test(html)).toBe(false);
+      }
+      await s.post("/admin/team-create", { slug: "xhs" });
+      setSystemTime(Date.now() + 61_000);
+      expect((await s.post("/admin/endpoint-check", { slug: "limited" })).status).toBe(303);
+      const fresh = await s.read();
+      expect(fresh.includes("/s/")).toBe(false);
+      expect(fresh.includes("https://limited.hub.example/mcp")).toBe(true);
+      expect(admin.listTeamEndpoints()).toHaveLength(1);
+    } finally {
+      setSystemTime();
+      admin.close();
+    }
+  });
+
+  for (const event of ["logout", "expiry", "disabled", "write-off", "registry", "parallel", "revoke", "before-get"]) {
+    test(`refuses stale or overlapping one-time results: ${event}`, async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { admin, registry } = makeFixture({}, async () => ["read", "search", "publish"], async (...args) => {
+        started.resolve();
+        await release.promise;
+        return bothReady(...args);
+      });
+      try {
+        const s = await endpointSession(admin);
+        const other = await endpointSession(admin);
+        registry.servers.xhs!.allowedTools!.push("publish");
+        await s.toggle("xhs", "write", "on");
+        const create = () => s.post("/admin/team-create", { slug: "xhs", access: "write" });
+        const pending = create();
+        await started.promise;
+        if (event === "logout") await s.post("/admin/logout", {});
+        if (event === "expiry") setSystemTime(Date.now() + 9 * 3600_000);
+        if (event === "disabled") await other.toggle("xhs", "enabled", "off");
+        if (event === "write-off") await other.toggle("xhs", "write", "off");
+        if (event === "registry") registry.servers.xhs!.allowedTools = ["read"];
+        if (event === "parallel") expect((await create()).status).toBe(409);
+        release.resolve();
+        const res = await pending;
+        if (["parallel", "revoke", "before-get"].includes(event)) {
+          expect(res.status).toBe(303);
+          expect(admin.listTeamEndpoints()).toHaveLength(1);
+          expect((await other.read()).includes("/s/")).toBe(false);
+          if (event === "revoke") await other.post("/admin/team-revoke", { id: admin.listTeamEndpoints()[0]!.id });
+          if (event === "before-get") await other.toggle("xhs", "write", "off");
+          const first = await s.read();
+          expect(first.includes("/s/")).toBe(event === "parallel");
+          expect((await s.read()).includes("/s/")).toBe(false);
+        } else {
+          expect(res.status).toBe(["logout", "expiry"].includes(event) ? 401 : 409);
+          expect(admin.listTeamEndpoints()).toHaveLength(0);
+        }
+      } finally {
+        release.resolve();
+        if (event === "expiry") setSystemTime();
+        admin.close();
+      }
+    });
+  }
+});
+
 describe("audit and persistence", () => {
   const dirs: string[] = [];
   afterEach(() => {
@@ -698,7 +1089,8 @@ describe("audit and persistence", () => {
       const first = makeFixture({
         dbPath,
         teamEndpoints: [{ slug: "paper", token: staticToken, label: "Static Team", scopes: ["mcp:write"] }],
-      });
+      }, async () => ["read", "search", "publish"], bothReady);
+      first.registry.servers.xhs!.allowedTools!.push("publish");
       // Static endpoint normalizes mcp:read alongside mcp:write and only matches its configured slug
       expect(first.admin.verifyTeamToken("paper", staticToken, "https://hub.example/mcp/paper")).toMatchObject({
         clientId: "team:Static Team",
@@ -722,6 +1114,9 @@ describe("audit and persistence", () => {
       expect((await postAdmin("/admin/team-create", { csrf: s1.csrf, slug: "disabled", access: "read" })).status).toBe(409);
       expect((await postAdmin("/admin/team-create", { csrf: s1.csrf, slug: "missing", access: "read" })).status).toBe(404);
       expect((await postAdmin("/admin/team-revoke", { csrf: s1.csrf, id: "static-1" })).status).toBe(404);
+      expect((await postAdmin("/admin/toggle", {
+        csrf: s1.csrf, slug: "xhs", switch: "write", value: "on",
+      })).status).toBe(303);
 
       const createRes = await postAdmin("/admin/team-create", {
         csrf: s1.csrf,
@@ -730,21 +1125,26 @@ describe("audit and persistence", () => {
         access: "write",
       });
       expect(createRes.status).toBe(303);
+      expect(createRes.headers.get("location") === "/admin").toBe(true);
+      expect((await createRes.text()).length).toBe(0);
 
       // HEAD does not consume the one-time secret URL banner
       const headRes = await first.admin.handle(request(HTTPS_ORIGIN, "/admin", { method: "HEAD", headers: { Cookie: s1.cookie } }));
       expect(headRes.status).toBe(200);
+      expect((await headRes.text()).includes("/s/")).toBe(false);
 
       // First GET displays the one-time path & subdomain secret URLs; second GET never displays the secret again
       const dashOnce = await (await first.admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s1.cookie } }))).text();
-      expect(dashOnce).toContain("Marketing &lt;Team&gt;");
+      expect(dashOnce.includes("Marketing &lt;Team&gt;")).toBe(true);
       const matchUrl = /https:\/\/hub\.example\/mcp\/xhs\/s\/([A-Za-z0-9_-]{24,})/.exec(dashOnce);
-      expect(matchUrl).toBeTruthy();
+      expect(!!matchUrl).toBe(true);
       const dynamicSecret = matchUrl![1]!;
-      expect(dashOnce).toContain(`https://xhs.hub.example/mcp/s/${dynamicSecret}`);
+      expect(dashOnce.includes(`https://xhs.hub.example/mcp/s/${dynamicSecret}`)).toBe(true);
+      expect(dashOnce.split(dynamicSecret).length - 1).toBe(2);
+      expect(dashOnce.includes("<script")).toBe(false);
 
       const dashAgain = await (await first.admin.handle(request(HTTPS_ORIGIN, "/admin", { headers: { Cookie: s1.cookie } }))).text();
-      expect(dashAgain).not.toContain(dynamicSecret);
+      expect(dashAgain.includes(dynamicSecret)).toBe(false);
 
       // SQLite never stores the plaintext secret token
       first.admin.close();

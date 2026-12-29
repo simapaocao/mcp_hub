@@ -1,11 +1,13 @@
 import { Check, X } from "lucide";
 import type { GatewayOptions, GrantSummary, OAuthGrantType, Principal, Target } from "../shared/types";
+import { registeredTarget, serviceOrigins } from "./authority";
 import { digest, matchesDigest, OAuthStore, randomToken, type Authorization, type OAuthClient } from "./store";
 
 const SCOPES = ["mcp:read", "mcp:write"];
 const METHODS = ["none", "client_secret_basic", "client_secret_post"];
 const DCR_GRANTS: OAuthGrantType[] = ["authorization_code", "refresh_token"];
 const ALL_GRANTS: OAuthGrantType[] = ["authorization_code", "refresh_token", "client_credentials"];
+const GEMINI_REDIRECT = /^https:\/\/oauth-redirect\.googleusercontent\.com\/r\/user_bound_custom-mcp-[a-f0-9]{24}$/;
 const PROTECTED = "/.well-known/oauth-protected-resource";
 const METADATA = [PROTECTED, "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"];
 const NO_STORE = { "Cache-Control": "no-store", Pragma: "no-cache", "Referrer-Policy": "no-referrer" };
@@ -36,10 +38,11 @@ function metadata(issuer: string, endpointBase = issuer) {
   };
 }
 
-function challenge(target: Target) {
+function challenge(target: Target, writable = true) {
   const url = target.issuer + PROTECTED + new URL(target.resource).pathname;
+  const scope = writable ? "mcp:read mcp:write" : "mcp:read";
   return json({ error: "invalid_token" }, 401, {
-    "WWW-Authenticate": `Bearer resource_metadata="${url}", scope="mcp:read"`,
+    "WWW-Authenticate": `Bearer resource_metadata="${url}", scope="${scope}"`,
   });
 }
 
@@ -205,7 +208,8 @@ function authenticate(req: Request, form: URLSearchParams, lookup: (id: string) 
   return secret && matchesDigest(secret, client.secretHash) ? client : null;
 }
 
-interface Pending extends Authorization {
+interface Pending extends Omit<Authorization, "resource"> {
+  resource: string | null; // Only the administrator can complete a Gemini origin-only request.
   actionPath: string;
   state: string | null;
   expiresAt: number;
@@ -232,9 +236,11 @@ function consent(item: Pending, name: string, csrf: string, cookie?: string) {
     :focus-visible{outline:3px solid #ae6d10;outline-offset:2px}p[role]{color:#a52621}
     </style></head><body><main><strong>MCP Hub</strong><h1>授权访问</h1>
     <p><bdi>${escape(name)}</bdi> 请求访问以下资源。</p>
-    <dl><dt>资源</dt><dd>${escape(item.resource)}</dd><dt>权限</dt><dd>${permissions} (${escape(item.scope)})</dd>
+    <dl><dt>资源</dt><dd>${escape(item.resource ?? `${item.issuer}/mcp/`)}${item.resource === null ? "<em>服务标识</em>" : ""}</dd>
+    <dt>权限</dt><dd>${permissions} (${escape(item.scope)})</dd>
     <dt>回调地址</dt><dd><bdi>${escape(item.redirectUri)}</bdi></dd></dl>
     <form method="post" action="${escape(item.actionPath)}"><input type="hidden" name="csrf" value="${escape(csrf)}">
+    ${item.resource === null ? `<label>服务标识<input name="slug" type="text" maxlength="63" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>` : ""}
     <label>管理员密码<input name="password" type="password" autocomplete="current-password" required></label>
     ${cookie ? "" : `<p role="alert">密码错误，请重试。</p>`}
     <div><button name="decision" value="approve">${icon(Check)}允许访问</button>
@@ -262,7 +268,7 @@ function limitPerMinute(max: number) {
   };
 }
 
-export function createOAuth(options: GatewayOptions) {
+export function createOAuth(options: GatewayOptions, isEnabled?: (slug: string) => boolean) {
   if (!options.adminPassword?.trim()) throw new Error("HUB_ADMIN_PASSWORD is required");
   const passwordHash = digest(options.adminPassword);
   const base = new URL(options.publicOrigin);
@@ -278,16 +284,25 @@ export function createOAuth(options: GatewayOptions) {
     return fixed.get(id) ?? store.client(issuer, id);
   }
 
-  function registered(slug: string) {
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug)) return false;
-    const registry = options.registry();
-    return Object.hasOwn(registry.servers, slug) || Object.hasOwn(registry.bundles, slug);
+  function geminiDcr(issuer: string, target: Target | undefined, app: OAuthClient, redirect: string | null) {
+    if (fixed.has(app.clientId)) return false;
+    if (target) {
+      if (issuer !== serviceOrigins(base, target.slug)?.sibling || !validTarget(issuer, target)) return false;
+    } else if (issuer !== base.origin) return false;
+    return app.redirectUris.some(uri => (redirect === null || uri === redirect) && GEMINI_REDIRECT.test(uri));
+  }
+
+  function registered(slug: string, requireEnabled = false) {
+    const config = registeredTarget(options.registry(), slug);
+    return !!config && (!requireEnabled || (config.enabled !== false && (isEnabled?.(slug) ?? true)));
   }
 
   function validTarget(issuer: string, target: Target) {
-    if (issuer !== target.issuer || !registered(target.slug)) return false;
-    if (issuer === base.origin) return target.resource === `${issuer}/mcp/${target.slug}`;
-    return issuer === `${base.protocol}//${target.slug}.${base.host}` && target.resource === `${issuer}/mcp`;
+    if (issuer !== target.issuer) return false;
+    if (issuer === base.origin) return target.resource === `${issuer}/mcp/${target.slug}` && registered(target.slug);
+    const origins = serviceOrigins(base, target.slug);
+    return target.resource === `${issuer}/mcp` && (issuer === origins?.legacy || issuer === origins?.sibling) &&
+      registered(target.slug, issuer === origins?.sibling);
   }
 
   // Match literal URLs. Parsing or normalising an untrusted URL could collapse distinct audiences.
@@ -329,9 +344,13 @@ export function createOAuth(options: GatewayOptions) {
       }
       challenge = rawChallenge;
     }
-    const resource = params.get("resource") ?? target?.resource;
-    if (!resource || !validResource(issuer, target, resource)) return error("invalid_target");
-    const granted = scopes(params.get("scope") ?? "mcp:read", app.scopes);
+    const requested = params.get("resource") ?? target?.resource;
+    if (!requested) return error("invalid_target");
+    const resource = requested === issuer && challenge && geminiDcr(issuer, target, app, redirectUri)
+      ? target?.resource ?? null : requested;
+    if (resource !== null && !validResource(issuer, target, resource)) return error("invalid_target");
+    if (resource !== null && params.has("slug")) return error("invalid_request");
+    const granted = scopes(params.get("scope") ?? app.scopes.join(" "), app.scopes);
     if (!granted) return error("invalid_scope");
 
     const now = Date.now();
@@ -357,12 +376,16 @@ export function createOAuth(options: GatewayOptions) {
     const item = pending.get(key);
     if (!item || item.issuer !== issuer || item.actionPath !== actionPath || item.expiresAt <= Date.now() || cookies?.length !== 1 ||
         !matchesDigest(cookies[0]!.slice(prefix.length), item.cookieHash)) return error("access_denied", 403);
-    if (!validResource(issuer, target, item.resource)) return error("invalid_target");
     const app = client(issuer, item.clientId);
     if (!app || !redirectAllowed(app, item.redirectUri)) return error("invalid_request");
-    const decision = form.get("decision") ?? "approve";
+    if (item.resource === null ? !geminiDcr(issuer, target, app, item.redirectUri) : !validResource(issuer, target, item.resource)) {
+      return error("invalid_target");
+    }
+    const decision = form.get("decision") ?? (item.resource === null ? null : "approve");
+    const allowed = ["decision", "password", "csrf"];
+    if (item.resource === null) allowed.push("slug");
     if ((decision !== "approve" && decision !== "deny") ||
-        [...form.keys()].some(k => !["decision", "password", "csrf"].includes(k))) return error("invalid_request");
+        [...form.keys()].some(k => !allowed.includes(k))) return error("invalid_request");
 
     const response = new URLSearchParams();
     if (decision === "deny") {
@@ -370,7 +393,13 @@ export function createOAuth(options: GatewayOptions) {
     } else {
       if (!canAttemptPassword()) return error("slow_down", 429);
       if (!matchesDigest(form.get("password") ?? "", passwordHash)) return consent(item, app.name, form.get("csrf")!);
-      response.set("code", store.issueCode(item));
+      let resource = item.resource;
+      if (resource === null) {
+        const slug = form.get("slug");
+        if (!slug || !registered(slug, true)) return error("invalid_target");
+        resource = `${issuer}/mcp/${slug}`;
+      }
+      response.set("code", store.issueCode({ ...item, resource }));
     }
     pending.delete(key);
     if (item.state !== null) response.set("state", item.state);
@@ -386,7 +415,12 @@ export function createOAuth(options: GatewayOptions) {
   function token(req: Request, form: URLSearchParams, issuer: string, revoke: boolean, target?: Target) {
     const app = authenticate(req, form, id => client(issuer, id));
     if (!app) return json({ error: "invalid_client" }, 401, { "WWW-Authenticate": `Basic realm="mcp-hub"` });
-    const resource = form.get("resource");
+    const grant = form.get("grant_type");
+    let resource = form.get("resource");
+    // A multi-redirect DCR may omit redirect_uri on refresh. This is only a resource alias;
+    // the code or refresh grant still pins the issuer, client and exact audience.
+    if (!revoke && resource === issuer && (grant === "authorization_code" || grant === "refresh_token") &&
+        geminiDcr(issuer, target, app, form.get("redirect_uri"))) resource = target?.resource ?? null;
     if (resource !== null && !validResource(issuer, target, resource)) return error("invalid_target");
     const binding = {
       issuer, clientId: app.clientId,
@@ -399,7 +433,7 @@ export function createOAuth(options: GatewayOptions) {
       return new Response(null, { status: 200, headers: NO_STORE });
     }
 
-    switch (form.get("grant_type")) {
+    switch (grant) {
       case "authorization_code": {
         if (!clientAllowsGrant(app, "authorization_code")) return error("unauthorized_client");
         const code = form.get("code");
@@ -447,6 +481,10 @@ export function createOAuth(options: GatewayOptions) {
     const actionPath = `${scopedPrefix}/oauth/authorize`;
     if (req.method === "GET") {
       if (path === "/oauth/authorize") return begin(searchParams, issuer, actionPath, target);
+      if (target && (path === PROTECTED || path.startsWith(PROTECTED + "/")) && searchParams.has("resource") &&
+          (searchParams.getAll("resource").length !== 1 || searchParams.get("resource") !== target.resource)) {
+        return error("invalid_target", 404);
+      }
       return discovery(path, issuer, scopedPrefix, target);
     }
     if (req.method !== "POST") return null;
@@ -462,7 +500,13 @@ export function createOAuth(options: GatewayOptions) {
   function verifyBearer(req: Request, target: Target): Principal | null {
     const value = /^Bearer +([\w-]{43})$/i.exec(req.headers.get("authorization") ?? "")?.[1];
     if (!value || !validTarget(target.issuer, target)) return null;
-    return store.verify(value, target);
+    const principal = store.verify(value, target);
+    if (principal && target.slug === "mobile" && target.issuer === base.origin) {
+      // Registered metadata selects discovery behavior only, never identity or scopes.
+      const app = client(target.issuer, principal.clientId);
+      if (app && geminiDcr(target.issuer, undefined, app, null)) principal.geminiDcr = true;
+    }
+    return principal;
   }
 
   return {

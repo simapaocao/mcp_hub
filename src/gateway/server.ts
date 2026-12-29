@@ -1,5 +1,7 @@
-import type { GatewayOptions, Registry, Target } from "../shared/types";
+import type { GatewayOptions, Target } from "../shared/types";
 import { createAdmin } from "./admin";
+import { authority, registeredTarget } from "./authority";
+import { teamProbeMarker, type EndpointProbe } from "./endpoint-probe";
 import { createOAuth } from "./oauth";
 import { createMcp } from "./virtual-mcp";
 
@@ -7,9 +9,8 @@ const MCP_HEADERS = "Accept, Content-Type, Mcp-Session-Id, MCP-Protocol-Version,
 const METHODS = "GET, POST, DELETE, OPTIONS";
 const METADATA = /^\/\.well-known\/(oauth-protected-resource|oauth-authorization-server|openid-configuration)(\/.*)?$/;
 const SCOPED_OAUTH = /^\/mcp\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\/(oauth\/(?:authorize|token|revoke|register)|\.well-known\/(?:oauth-protected-resource|oauth-authorization-server|openid-configuration))$/;
-const PATH_SECRET = /^\/mcp\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\/s\/([A-Za-z0-9_-]{24,256})$/;
-const SUB_SECRET = /^\/mcp\/s\/([A-Za-z0-9_-]{24,256})$/;
-const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const PATH_SECRET = /^\/mcp\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\/s\/([A-Za-z0-9_-]{24,256}|pr_[A-Za-z0-9_-]{20})$/;
+const SUB_SECRET = /^\/mcp\/s\/([A-Za-z0-9_-]{24,256}|pr_[A-Za-z0-9_-]{20})$/;
 
 function origin(value: string): URL {
   if (!/^https?:\/\//i.test(value) || !URL.canParse(value)) throw new Error("Invalid HTTP(S) origin");
@@ -18,17 +19,6 @@ function origin(value: string): URL {
     throw new Error("Expected an HTTP(S) origin without credentials, path, query or fragment");
   }
   return url;
-}
-
-function authority(req: Request, url: URL, base: URL) {
-  let host = (req.headers.get("host") ?? url.host).toLowerCase();
-  const port = base.protocol === "https:" ? ":443" : ":80";
-  if (!base.port && host.endsWith(port)) host = host.slice(0, -port.length);
-  if (host === base.host) return { issuer: base.origin, subdomain: undefined };
-  if (!host.endsWith(`.${base.host}`)) return null;
-  const subdomain = host.slice(0, -base.host.length - 1);
-  if (!SLUG.test(subdomain)) return null;
-  return { issuer: `${base.protocol}//${subdomain}.${base.host}`, subdomain };
 }
 
 function cors(response: Response, allowed: string | null) {
@@ -82,11 +72,7 @@ async function boundedRequest(req: Request, url: string, mcp: boolean): Promise<
   return new Request(url, { ...init, body: Buffer.concat(chunks, size) });
 }
 
-function registered(registry: Registry, slug: string) {
-  return SLUG.test(slug) && (Object.hasOwn(registry.servers, slug) || Object.hasOwn(registry.bundles, slug));
-}
-
-export function createGateway(options: GatewayOptions) {
+export function createGateway(options: GatewayOptions, endpointProbe?: EndpointProbe) {
   if (!options.adminPassword?.trim()) throw new Error("HUB_ADMIN_PASSWORD is required");
   if (options.bridgeUrl) {
     origin(options.bridgeUrl);
@@ -97,9 +83,9 @@ export function createGateway(options: GatewayOptions) {
   const base = origin(options.publicOrigin);
   const allowed = new Set(options.allowedOrigins?.map((value) => origin(value).origin));
   options = { ...options, publicOrigin: base.origin };
-  const oauth = createOAuth(options);
+  const oauth = createOAuth(options, slug => admin.isEnabled(slug));
   let mcp!: ReturnType<typeof createMcp>;
-  const admin = createAdmin(options, oauth, (slug, signal) => mcp.probe(slug, signal));
+  const admin = createAdmin(options, oauth, (slug, signal) => mcp.probe(slug, signal), endpointProbe);
   mcp = createMcp(options, admin);
   let closed = false;
 
@@ -116,21 +102,25 @@ export function createGateway(options: GatewayOptions) {
 
     const registry = options.registry();
 
-    // 1. Secret-path unauthenticated Team MCP endpoints (/mcp/<slug>/s/<token> or subdomain /mcp/s/<token>)
+    // 1. Team MCP endpoints authenticated by a secret path.
     const secretMatch = subdomain ? SUB_SECRET.exec(pathname) : PATH_SECRET.exec(pathname);
     if (secretMatch) {
       const secretSlug = subdomain ? subdomain : secretMatch[1]!;
       const secretToken = subdomain ? secretMatch[1]! : secretMatch[2]!;
-      if (!registered(registry, secretSlug) || !admin.isEnabled(secretSlug)) return missing();
+      if (!registeredTarget(registry, secretSlug) || !admin.isEnabled(secretSlug)) return missing();
+      // A probe is shorter than every valid credential and can only return 404.
+      const resource = issuer + (subdomain ? "/mcp" : `/mcp/${secretSlug}`);
+      if (secretToken.length < 24) {
+        const marker = req.method === "POST" && teamProbeMarker(secretToken, resource);
+        return marker ? new Response(null, {
+          status: 404, headers: { "X-MCP-Team-Probe": marker, "Cache-Control": "no-store" },
+        }) : missing();
+      }
       if (req.method === "OPTIONS") return new Response(null, { status: 204 });
       if (!["GET", "POST", "DELETE"].includes(req.method)) {
         return new Response(null, { status: 405, headers: { Allow: METHODS } });
       }
-      const secretTarget: Target = {
-        issuer,
-        slug: secretSlug,
-        resource: issuer + (subdomain ? "/mcp" : `/mcp/${secretSlug}`),
-      };
+      const secretTarget: Target = { issuer, slug: secretSlug, resource };
       const principal = admin.verifyTeamToken(secretSlug, secretToken, secretTarget.resource);
       if (!principal) return missing();
       if (req.method === "POST" && !/^application\/json\s*(?:;|$)/i.test(req.headers.get("Content-Type") ?? "")) {
@@ -144,7 +134,7 @@ export function createGateway(options: GatewayOptions) {
     const scopedMatch = !subdomain ? SCOPED_OAUTH.exec(pathname) : null;
     if (scopedMatch) {
       const scopedSlug = scopedMatch[1]!;
-      if (!registered(registry, scopedSlug) || !admin.isEnabled(scopedSlug)) return missing();
+      if (!registeredTarget(registry, scopedSlug) || !admin.isEnabled(scopedSlug)) return missing();
       if (req.method === "OPTIONS") return new Response(null, { status: 204 });
       const scopedTarget: Target = { issuer, slug: scopedSlug, resource: `${issuer}/mcp/${scopedSlug}` };
       const request = await boundedRequest(req, publicUrl, false);
@@ -173,7 +163,7 @@ export function createGateway(options: GatewayOptions) {
     }
     let target: Target | undefined;
     if (slug) {
-      if (!registered(registry, slug) || !admin.isEnabled(slug)) return missing();
+      if (!registeredTarget(registry, slug) || !admin.isEnabled(slug)) return missing();
       target = { issuer, slug, resource: issuer + (subdomain ? "/mcp" : `/mcp/${slug}`) };
     }
     if (req.method === "OPTIONS") return new Response(null, { status: 204 });
@@ -188,7 +178,9 @@ export function createGateway(options: GatewayOptions) {
       return new Response(null, { status: 405, headers: { Allow: METHODS } });
     }
     const principal = oauth.verifyBearer(req, target);
-    if (!principal || principal.resource !== target.resource) return oauth.challenge(target);
+    if (!principal || principal.resource !== target.resource) {
+      return oauth.challenge(target, true);
+    }
     if (req.method === "POST" && !/^application\/json\s*(?:;|$)/i.test(req.headers.get("Content-Type") ?? "")) {
       return new Response(null, { status: 415 });
     }
@@ -199,7 +191,7 @@ export function createGateway(options: GatewayOptions) {
   return {
     async fetch(req: Request): Promise<Response> {
       const url = new URL(req.url);
-      const host = authority(req, url, base);
+      const host = authority(base, url, req.headers.get("host"));
       if (!host) return new Response("Invalid Host", { status: 400 });
       const source = req.headers.get("Origin");
       const privatePage =

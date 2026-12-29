@@ -15,6 +15,7 @@ interface Session {
   directKey?: string;
   version: string;
   sources: Map<string, Upstream>;
+  recovery?: Upstream;
 }
 
 // Resolve exact public names once. Never infer a route by stripping a matching prefix.
@@ -67,14 +68,14 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
     const session = sessions.get(key);
     if (!session) return;
     sessions.delete(key);
-    await Promise.all([...session.sources.values()].map((source) => source.close()));
+    await Promise.all([...session.sources.values(), session.recovery].map((source) => source?.close()));
   }
   const sweep = setInterval(() => {
     for (const [key, session] of sessions) if (session.expires <= Date.now()) void release(key);
   }, 60_000);
   sweep.unref();
 
-  async function dispatch(req: Request, { slug, resource }: Target, principal: Principal, rpc?: JSONRPCMessage) {
+  async function dispatch(req: Request, { issuer, slug, resource }: Target, principal: Principal, rpc?: JSONRPCMessage) {
     const registry = options.registry();
     const rules = routing(registry, slug, principal, admin);
     if (rules instanceof Response) return rules;
@@ -83,19 +84,22 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
     const method = request?.method;
     const id = rpc && "id" in rpc ? rpc.id ?? null : null;
     const sid = req.headers.get("mcp-session-id");
-    const key = `${slug}:${sid}`;
+    let key = `${slug}:${sid}`;
     const owner = JSON.stringify([resource, principal.grantId, principal.clientId]);
     const expires = Date.now() + (server?.idleTimeoutMs ?? 30 * 60_000);
-    const session = sid ? sessions.get(key) : undefined;
-    if (sid !== null) {
-      if (!session || session.owner !== owner) return error(404, "Session not found", id);
-      if (session.expires <= Date.now() || session.directKey !== directKey) {
-        void release(key);
-        return error(404, "Session not found", id);
-      }
+    const discovery = principal.geminiDcr && issuer === options.publicOrigin && slug === "mobile" &&
+      server?.transport === "stdio" && server.location === "bridge" && directKey === undefined &&
+      method === "tools/list" && id !== null;
+    const candidate = sid ? sessions.get(key) : undefined;
+    let session = candidate?.owner === owner ? candidate : undefined;
+    if (session && (session.expires <= Date.now() || session.directKey !== directKey)) {
+      void release(key);
+      session = undefined;
+    }
+    if (session) {
       if (method === "initialize") return error(400, "Session already initialized", id);
       session.expires = expires;
-    }
+    } else if (sid !== null && !discovery) return error(404, "Session not found", id);
 
     const name = request?.params?.name;
     const route = method === "tools/call" && toolName(name) ? allowed(name) : undefined;
@@ -132,19 +136,32 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
         protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: slug, version: "1.0" },
       } }, { headers: { "mcp-session-id": assigned, "mcp-protocol-version": version } });
     }
+    const protocol = req.headers.get("mcp-protocol-version");
+    let assigned: string | undefined;
+    if (!session && discovery) {
+      // A fresh grant can arrive with a stale SID. Never adopt it or borrow its upstream.
+      req.signal.throwIfAborted();
+      if (closed) return error(503, "Gateway closed", id);
+      const version = protocol ?? LATEST_PROTOCOL_VERSION;
+      if (!SUPPORTED_PROTOCOL_VERSIONS.includes(version)) return error(400, "Unexpected MCP version", id);
+      assigned = crypto.randomUUID();
+      key = `${slug}:${assigned}`;
+      session = { owner, expires, version, sources: new Map() };
+      sessions.set(key, session);
+    }
     if (!session) return error(400, "Missing Mcp-Session-Id", id);
     if (req.method === "DELETE") {
       await release(key);
       return new Response(null, { status: 200 });
     }
     if (req.method === "GET") return new Response(null, { status: 405, headers: { allow: "POST, DELETE" } });
-    const protocol = req.headers.get("mcp-protocol-version");
     if (protocol !== null && protocol !== session.version) return error(400, "Unexpected MCP version", id);
     if (!request || id === null) return new Response(null, { status: 202 });
     if (method === "ping") return Response.json({ jsonrpc: "2.0", id, result: {} });
     if (method !== "tools/list" && method !== "tools/call") return error(200, "Method not found", id, -32601);
 
     const { sources, version } = session;
+    const deadline = discovery ? AbortSignal.timeout(server.timeoutMs ?? 60_000) : undefined;
     async function run<T>(source: string, action: (client: Upstream, signal: AbortSignal) => Promise<T>) {
       const config = registry.servers[source]!;
       let client = sources.get(source);
@@ -153,7 +170,7 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
         client = new Upstream(options, proxy, source, version, config);
         sources.set(source, client);
       }
-      const timeout = AbortSignal.timeout(config.timeoutMs ?? 60_000);
+      const timeout = deadline ?? AbortSignal.timeout(config.timeoutMs ?? 60_000);
       client.enter();
       let left = false;
       try {
@@ -189,10 +206,52 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
       });
     }
 
-    const names = bundle ? new Set([...routes.keys()].flatMap((name) => {
+    if (!bundle) {
+      const previous = sources.get(slug);
+      const retryable = discovery && previous?.hasSession;
+      const snapshot = discovery && JSON.stringify(server);
+      const checkDiscovery = () => {
+        req.signal.throwIfAborted();
+        deadline?.throwIfAborted();
+        if (closed || sessions.get(key) !== session || session.expires <= Date.now() || !admin.isEnabled(slug) ||
+            JSON.stringify(options.registry().servers[slug]) !== snapshot) throw new UpstreamError(404);
+      };
+      let replacement: Upstream | undefined;
+      try {
+        let catalog;
+        try {
+          catalog = await run(slug, (client, signal) => client.list(signal, retryable && client === previous));
+        } catch (cause) {
+          if (!(cause instanceof UpstreamError && cause.missingSession) || sources.has(slug) || session.recovery) throw cause;
+          checkDiscovery();
+          // Do not expose a cancellable reconnect to concurrent calls until discovery succeeds.
+          replacement = session.recovery = new Upstream(options, proxy, slug, version, server!);
+          const signal = await replacement.connect(req, deadline);
+          catalog = await replacement.list(signal);
+        }
+        if (discovery) checkDiscovery();
+        else req.signal.throwIfAborted();
+        const tools: Fields[] = [];
+        for (const [name, tool] of catalog) if (allowed(name)) tools.push(tool);
+        const headers = assigned ? { "mcp-session-id": assigned, "mcp-protocol-version": version } : undefined;
+        const response = Response.json({ jsonrpc: "2.0", id, result: { tools } }, { headers });
+        if (replacement && !sources.has(slug)) sources.set(slug, replacement);
+        return response;
+      } catch (cause) {
+        if (assigned) void release(key);
+        throw cause;
+      } finally {
+        if (replacement) {
+          session.recovery = undefined;
+          if (sources.get(slug) !== replacement) void replacement.close();
+        }
+      }
+    }
+
+    const names = new Set([...routes.keys()].flatMap((name) => {
       const route = allowed(name);
       return route ? [route.source] : [];
-    })) : new Set([slug]);
+    }));
     const results = await Promise.allSettled([...names].map(async (source) => {
       const tools = await run(source, (client, signal) => client.list(signal));
       return [source, tools] as const;
@@ -203,13 +262,9 @@ export function createMcp(options: GatewayOptions, admin: Policy) {
     // A partially offline bundle still serves its other members. Never replay failed tool calls.
     if (!catalogs.size && results[0]?.status === "rejected") throw results[0].reason;
     const tools: Fields[] = [];
-    if (bundle) {
-      for (const [name, { source, raw }] of routes) {
-        const tool = catalogs.get(source)?.get(raw);
-        if (tool && allowed(name)) tools.push({ ...tool, name });
-      }
-    } else {
-      for (const [name, tool] of catalogs.get(slug)!) if (allowed(name)) tools.push(tool);
+    for (const [name, { source, raw }] of routes) {
+      const tool = catalogs.get(source)?.get(raw);
+      if (tool && allowed(name)) tools.push({ ...tool, name });
     }
     return Response.json({ jsonrpc: "2.0", id, result: { tools } });
   }

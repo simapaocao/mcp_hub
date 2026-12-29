@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auth, UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -9,9 +9,10 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
-import type { FetchLike, Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { CallToolRequestSchema, ListToolsRequestSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { CallToolRequestSchema, LATEST_PROTOCOL_VERSION, ListToolsRequestSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { createBridge } from "../src/bridge/bridge-server";
+import { createEndpointProbe } from "../src/gateway/endpoint-probe";
 import { createGateway } from "../src/gateway/server";
 import { loadRegistry } from "../src/shared/config";
 import type { Registry } from "../src/shared/types";
@@ -23,21 +24,19 @@ const GEMINI_REDIRECT_URI = "https://gemini.google.com/oauth/callback";
 const ADMIN_PASSWORD = "e2e-strong-admin-password";
 const BRIDGE_TOKEN = "e2e-shared-bridge-secret";
 
-// Generate a shared test SAN TLS certificate once per test file run for real HTTPS + __Host-/Secure verification
-const tlsDir = mkdtempSync(join(tmpdir(), "mcp-hub-e2e-tls-"));
-const tlsKeyPath = join(tlsDir, "key.pem");
-const tlsCertPath = join(tlsDir, "cert.pem");
+const FLAT_ORIGIN = "https://mcp.hub.example";
+// The sibling and legacy hostnames require different wildcard depths. Keep both PEMs in memory.
 const certGen = Bun.spawnSync([
   "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-  "-nodes", "-keyout", tlsKeyPath, "-out", tlsCertPath, "-days", "1",
-  "-subj", "/CN=hub.example", "-addext", "subjectAltName=DNS:hub.example,DNS:*.hub.example",
+  "-nodes", "-keyout", "-", "-out", "-", "-days", "1",
+  "-subj", "/CN=hub.example", "-addext", "subjectAltName=DNS:hub.example,DNS:*.hub.example,DNS:*.mcp.hub.example",
 ]);
-if (certGen.exitCode !== 0) {
-  throw new Error(`Failed to generate test TLS certificate: ${certGen.stderr.toString()}`);
+const pem = certGen.stdout.toString();
+const TLS_KEY = pem.match(/-----BEGIN (?:EC )?PRIVATE KEY-----[\s\S]+?-----END (?:EC )?PRIVATE KEY-----/)?.[0];
+const TLS_CERT = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)?.[0];
+if (certGen.exitCode !== 0 || !TLS_KEY || !TLS_CERT) {
+  throw new Error("Failed to generate isolated test TLS certificate");
 }
-const TLS_KEY = readFileSync(tlsKeyPath);
-const TLS_CERT = readFileSync(tlsCertPath);
-rmSync(tlsDir, { recursive: true, force: true });
 
 const disposers: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => {
@@ -72,8 +71,9 @@ function assertHostSecureCookie(
   return pair;
 }
 
-function startCloudStreamableUpstream() {
+function startCloudStreamableUpstream(catalog?: readonly string[]) {
   const seenHeaders: Record<string, string>[] = [];
+  let toolCalls = 0;
   const sessions = new Map<string, { server: Server; transport: WebStandardStreamableHTTPServerTransport }>();
 
   function buildSession() {
@@ -83,15 +83,16 @@ function startCloudStreamableUpstream() {
       { capabilities: { tools: {} } },
     );
     mcp.setRequestHandler(ListToolsRequestSchema, () => ({
-      tools: [
+      tools: catalog ? catalog.map(name => ({ name, inputSchema: { type: "object" as const } })) : [
         { name: "search", description: "Search docs", inputSchema: { type: "object" } },
         { name: "publish", description: "Publish doc", inputSchema: { type: "object" } },
         { name: "internal_secret", description: "Hidden tool", inputSchema: { type: "object" } },
       ],
     }));
-    mcp.setRequestHandler(CallToolRequestSchema, ({ params }) => ({
-      content: [{ type: "text", text: JSON.stringify({ tool: params.name, args: params.arguments ?? {} }) }],
-    }));
+    mcp.setRequestHandler(CallToolRequestSchema, ({ params }) => {
+      toolCalls++;
+      return { content: [{ type: "text", text: JSON.stringify({ tool: params.name, args: params.arguments ?? {} }) }] };
+    });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => id,
       onsessionclosed: () => { sessions.delete(id); },
@@ -122,7 +123,7 @@ function startCloudStreamableUpstream() {
     await httpServer.stop(true);
   });
 
-  return { origin: httpServer.url.origin, seenHeaders, activeSessionCount: () => sessions.size };
+  return { origin: httpServer.url.origin, seenHeaders, activeSessionCount: () => sessions.size, toolCalls: () => toolCalls };
 }
 
 function startLegacySseUpstream() {
@@ -205,12 +206,12 @@ function startLegacySseUpstream() {
   return { origin: httpServer.url.origin, seenHeaders, activeSessionCount: () => sessions.size };
 }
 
-function createE2EHarness() {
+function createE2EHarness(redirectUri = GEMINI_REDIRECT_URI, readOnlyMetadata?: URL, publicOrigin = PUBLIC_ORIGIN) {
   const dir = mkdtempSync(join(tmpdir(), "mcp-hub-e2e-"));
   disposers.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
 
   const configPath = join(dir, "servers.json");
-  const dbPath = join(dir, "hub.sqlite");
+  const dbPath = ":memory:";
   const logDir = join(dir, "bridge-logs");
 
   const cloud = startCloudStreamableUpstream();
@@ -269,7 +270,7 @@ function createE2EHarness() {
     renameSync(staged, configPath);
   }
 
-  writeRegistryAtomic(initialRegistry);
+  writeRegistryAtomic(publicOrigin === FLAT_ORIGIN ? { servers: {}, bundles: {} } : initialRegistry);
   const registryLoader = loadRegistry(configPath);
 
   const bridge = createBridge({
@@ -290,8 +291,24 @@ function createE2EHarness() {
   });
   disposers.push(() => bridgeHttp.stop(true));
 
+  const probeResponses: { host: string; result: string; anonymous: boolean }[] = [];
+  const probe = createEndpointProbe(async req => {
+    const res = await gatewayFetch(req);
+    const { pathname } = new URL(req.url);
+    const stage = pathname === "/.well-known/oauth-authorization-server" ? "as" :
+      pathname === "/.well-known/oauth-protected-resource" ? "root" :
+      pathname.startsWith("/.well-known/oauth-protected-resource/") ? "prm" :
+      pathname.includes("/s/") ? "team" : "oauth";
+    probeResponses.push({
+      host: req.headers.get("host") ?? "",
+      result: `${req.method} ${stage} ${res.status}`,
+      anonymous: !req.headers.has("authorization") && !req.headers.has("cookie"),
+    });
+    // Hide the loopback transport URL without changing any gateway response data.
+    return new Response(res.body, res);
+  });
   const gateway = createGateway({
-    publicOrigin: PUBLIC_ORIGIN,
+    publicOrigin,
     adminPassword: ADMIN_PASSWORD,
     dbPath,
     registry: registryLoader,
@@ -305,7 +322,7 @@ function createE2EHarness() {
         redirectUris: [GEMINI_REDIRECT_URI],
       },
     ],
-  });
+  }, probe);
   disposers.push(() => gateway.close());
 
   const gatewayHttps = Bun.serve({
@@ -314,16 +331,24 @@ function createE2EHarness() {
     idleTimeout: 0,
     maxRequestBodySize: 2 * 1024 * 1024,
     tls: { key: TLS_KEY, cert: TLS_CERT },
-    fetch: gateway.fetch,
+    async fetch(req) {
+      const response = await gateway.fetch(req);
+      if (readOnlyMetadata && req.headers.get("host") === readOnlyMetadata.host &&
+          new URL(req.url).pathname === readOnlyMetadata.pathname && response.ok) {
+        const data = await response.json() as Record<string, unknown>;
+        return Response.json({ ...data, scopes_supported: ["mcp:read"] });
+      }
+      return response;
+    },
   });
   disposers.push(() => gatewayHttps.stop(true));
 
   // Route https://hub.example and https://*.hub.example over REAL TLS to gatewayHttps
-  const gatewayFetch: FetchLike = async (input: string | URL | Request, init?: RequestInit) => {
+  const gatewayFetch = async (input: string | URL | Request, init?: RequestInit) => {
     const original = input instanceof Request ? input : new Request(String(input), init);
     const parsed = new URL(original.url);
     if (parsed.protocol !== "https:") {
-      throw new Error(`Expected real HTTPS URL in E2E harness, got ${parsed.href}`);
+      throw new Error("Expected HTTPS in E2E harness");
     }
     const headers = new Headers(input instanceof Request ? original.headers : undefined);
     if (init?.headers) {
@@ -337,7 +362,7 @@ function createE2EHarness() {
       body: init?.body ?? (original.body ? await original.arrayBuffer() : undefined),
       redirect: init?.redirect ?? "manual",
       signal: init?.signal ?? original.signal,
-      tls: { rejectUnauthorized: false, serverName: parsed.hostname },
+      tls: { ca: TLS_CERT, rejectUnauthorized: true, serverName: parsed.hostname },
     });
   };
 
@@ -363,7 +388,7 @@ function createE2EHarness() {
     // Clearing cookie on 302 also carries __Host- and Secure
     assertHostSecureCookie(postRes, "__Host-hub-oauth", "Lax");
     const location = new URL(postRes.headers.get("location")!);
-    expect(location.origin + location.pathname).toBe(GEMINI_REDIRECT_URI);
+    expect(location.origin + location.pathname).toBe(redirectUri);
     expect(location.searchParams.get("iss")).toBe(authUrl.origin);
     const code = location.searchParams.get("code");
     expect(code).toBeTruthy();
@@ -383,7 +408,7 @@ function createE2EHarness() {
 
     const metadata: OAuthClientMetadata = {
       client_name: "Gemini Web MCP Connector",
-      redirect_uris: [GEMINI_REDIRECT_URI],
+      redirect_uris: [redirectUri],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "client_secret_post",
@@ -392,7 +417,7 @@ function createE2EHarness() {
 
     const provider: OAuthClientProvider = {
       get redirectUrl() {
-        return GEMINI_REDIRECT_URI;
+        return redirectUri;
       },
       get clientMetadata() {
         return metadata;
@@ -473,26 +498,457 @@ function createE2EHarness() {
   }
 
   return {
+    publicOrigin,
     initialRegistry,
     writeRegistryAtomic,
     cloud,
     legacy,
     gatewayHttps,
     gatewayFetch,
+    probeResponses,
     approveConsent,
     issueTokenOnly,
     connectAuthenticatedClient,
   };
 }
 
+type Harness = ReturnType<typeof createE2EHarness>;
+
+// Use the rendered submit button (including formaction), hidden values and available options.
+function adminForm(html: string, action: string, fields: Record<string, string>) {
+  let formAction = "";
+  let body: URLSearchParams;
+  let select = "";
+  let submitted: URLSearchParams | undefined;
+  new HTMLRewriter()
+    .on("form[method=post]", { element(el) {
+      formAction = el.getAttribute("action") ?? "";
+      body = new URLSearchParams();
+    } })
+    .on("form[method=post] input[name]:not([disabled])", { element(el) {
+      const name = el.getAttribute("name")!;
+      const value = el.getAttribute("value") ?? "";
+      body.set(name, el.getAttribute("type") === "hidden" ? value : fields[name] ?? value);
+    } })
+    .on("form[method=post] select[name]", { element(el) { select = el.getAttribute("name")!; } })
+    .on("form[method=post] select:not([disabled]) option:not([disabled])", { element(el) {
+      const value = el.getAttribute("value")!;
+      if (fields[select] === value || (fields[select] === undefined && (!body.has(select) || el.hasAttribute("selected")))) {
+        body.set(select, value);
+      }
+    } })
+    .on("form[method=post] button[type=submit]:not([disabled])", { element(el) {
+      if ((el.getAttribute("formaction") ?? formAction) === action &&
+          Object.entries(fields).every(([name, value]) => body.get(name) === value)) submitted = body;
+    } })
+    .transform(html);
+  if (!submitted?.get("csrf")) throw new Error("Missing enabled admin form or CSRF field");
+  return submitted;
+}
+
+async function loginAdmin(h: Harness) {
+  const login = await h.gatewayFetch(`${h.publicOrigin}/admin`);
+  expect(login.status).toBe(200);
+  let cookie = assertHostSecureCookie(login, "__Host-hub-admin-csrf", "Strict");
+  async function submit(action: string, body: URLSearchParams, status = 303) {
+    const res = await h.gatewayFetch(h.publicOrigin + action, {
+      method: "POST", headers: { cookie, origin: h.publicOrigin, "content-type": "application/x-www-form-urlencoded" }, body,
+    });
+    expect(res.status).toBe(status);
+    if (status === 303) expect(res.headers.get("location") === "/admin").toBe(true);
+    return res;
+  }
+  const action = "/admin/login";
+  const res = await submit(action, adminForm(await login.text(), action, { password: ADMIN_PASSWORD }));
+  cookie = assertHostSecureCookie(res, "__Host-hub-admin", "Strict");
+  async function read() {
+    const page = await h.gatewayFetch(`${h.publicOrigin}/admin`, { headers: { cookie } });
+    expect(page.status).toBe(200);
+    expect(page.headers.get("cache-control")?.includes("no-store")).toBe(true);
+    return page.text();
+  }
+  async function toggle(slug: string, value: "on" | "off") {
+    const action = "/admin/toggle";
+    await submit(action, adminForm(await read(), action, { slug, switch: "write", value }));
+  }
+  return { read, submit, toggle, sessionCookie: cookie };
+}
+
+const NF_TOOLS = [
+  "nf_list_instances", "nf_list_projects", "nf_list_sessions", "nf_get_session", "nf_create_session",
+  "nf_send_message", "nf_interrupt_session", "nf_attention", "nf_session_ops", "nf_batch", "nf_control",
+  "nf_env", "nf_catalog", "nf_git", "nf_files",
+];
+const NF_READ = ["nf_list_instances", "nf_list_projects", "nf_list_sessions", "nf_get_session", "nf_env"];
+
+function isolatedCatalog(h: Harness, slug: string, all: string[], read: string[]) {
+  const upstream = startCloudStreamableUpstream([...all, "not_allowlisted"]);
+  const registry: Registry = {
+    servers: {
+      [slug]: {
+        label: slug, location: "cloud", transport: "streamable-http", mode: "virtual",
+        targetUrl: `${upstream.origin}/mcp`, allowedTools: all, writeTools: all.filter(name => !read.includes(name)),
+      },
+      cloud: { ...h.initialRegistry.servers.cloud!, headers: undefined },
+    },
+    bundles: {},
+  };
+  h.writeRegistryAtomic(registry);
+  return { ...upstream, registry };
+}
+
+async function listCatalog(h: Harness, url: string, expected: string[], auth?: string | { bearer: string }, otherTeamUrls: string[] = []) {
+  // SDK exceptions can include request URLs. Never print an address, grant or response body.
+  const scope = typeof auth === "string" ? auth : undefined;
+  const grant = scope ? await h.issueTokenOnly(url, scope).catch(() => {
+    throw new Error("Isolated DCR authorization failed");
+  }) : undefined;
+  if (grant) {
+    const authUrl = grant.pendingAuthUrl()!;
+    const clientId = grant.currentClient()?.client_id;
+    expect(!!clientId && authUrl.searchParams.get("client_id") === clientId).toBe(true);
+    expect(authUrl.origin === new URL(url).origin).toBe(true);
+    expect(authUrl.searchParams.get("resource") === url).toBe(true);
+    expect(authUrl.searchParams.get("code_challenge_method") === "S256").toBe(true);
+    expect(authUrl.searchParams.get("scope") === scope).toBe(true);
+    expect(grant.currentTokens()?.scope === scope).toBe(true);
+  }
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    fetch: h.gatewayFetch, authProvider: grant?.provider,
+    requestInit: typeof auth === "object" ? { headers: { authorization: `Bearer ${auth.bearer}` } } : undefined,
+  });
+  const client = new Client({ name: "isolated-catalog", version: "1" });
+  let names: string[];
+  let initialized: boolean;
+  const foreignSessionStatuses: number[] = [];
+  try {
+    await client.connect(transport);
+    initialized = !!transport.sessionId && !!client.getServerCapabilities()?.tools;
+    for (const other of otherTeamUrls) {
+      const foreign = await h.gatewayFetch(other, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": transport.sessionId! },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      foreignSessionStatuses.push(foreign.status);
+      await foreign.body?.cancel();
+    }
+    names = (await client.listTools()).tools.map(tool => tool.name);
+    await transport.terminateSession();
+  } catch {
+    throw new Error(auth ? "OAuth catalog handshake or list failed" : "Team catalog handshake or list failed");
+  } finally {
+    await transport.close();
+  }
+  expect(initialized).toBe(true);
+  expect(foreignSessionStatuses).toEqual(otherTeamUrls.map(() => 404));
+  expect(names.length).toBe(expected.length);
+  expect(names.every((name, index) => name === expected[index])).toBe(true);
+  return grant?.currentTokens()?.access_token;
+}
+
+async function checkDiscovery(h: Harness, endpoint: string, writable: boolean) {
+  const { origin, pathname } = new URL(endpoint);
+  const subdomain = origin !== h.publicOrigin;
+  const prm = `${origin}/.well-known/oauth-protected-resource`;
+  const challenge = await h.gatewayFetch(endpoint, { method: "POST" });
+  expect(challenge.status).toBe(401);
+  const scope = "mcp:read mcp:write";
+  expect(challenge.headers.get("www-authenticate") === `Bearer resource_metadata="${prm}${pathname}", scope="${scope}"`).toBe(true);
+  for (const url of subdomain ? [prm, prm + pathname] : [prm + pathname]) {
+    const response = await h.gatewayFetch(url);
+    expect(response.status).toBe(200);
+    const data = await response.json() as { resource: string; authorization_servers: string[] };
+    expect(data.resource === endpoint && data.authorization_servers.length === 1 && data.authorization_servers[0] === origin).toBe(true);
+  }
+  for (const suffix of ["", pathname]) {
+    const response = await h.gatewayFetch(`${origin}/.well-known/oauth-authorization-server${suffix}`);
+    expect(response.status).toBe(200);
+    const metadata = await response.json() as Record<string, unknown>;
+    expect(metadata.issuer === origin && metadata.authorization_endpoint === `${origin}/oauth/authorize` &&
+      metadata.registration_endpoint === `${origin}/oauth/register` && metadata.token_endpoint === `${origin}/oauth/token`).toBe(true);
+    expect(Array.isArray(metadata.code_challenge_methods_supported) && metadata.code_challenge_methods_supported.includes("S256")).toBe(true);
+  }
+  expect((await h.gatewayFetch(endpoint, { headers: { host: "other.invalid" } })).status).toBe(400);
+}
+
 describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
+  for (const [publicOrigin, writable] of [
+    [PUBLIC_ORIGIN, false], [PUBLIC_ORIGIN, true], [FLAT_ORIGIN, false], [FLAT_ORIGIN, true],
+  ] as const) {
+    const flat = publicOrigin === FLAT_ORIGIN;
+    test(`NF readiness: ${flat ? "sibling" : "nested"} OAuth and Team endpoints list ${writable ? 15 : 5} tools`, async () => {
+      const h = createE2EHarness(GEMINI_REDIRECT_URI, undefined, publicOrigin);
+      const upstream = isolatedCatalog(h, "nf", NF_TOOLS, NF_READ);
+      const base = new URL(publicOrigin);
+      const legacy = `${base.protocol}//nf.${base.host}/mcp`;
+      const existing = flat ? await listCatalog(h, legacy, NF_READ, "mcp:read") : undefined;
+      const admin = await loginAdmin(h);
+      const check = "/admin/endpoint-check";
+      const create = "/admin/team-create";
+      const initial = await admin.read();
+      expect(adminForm(initial, "/admin/toggle", { slug: "nf", switch: "write" }).get("value") === "on").toBe(true);
+      for (const action of [check, create]) {
+        const invalid = adminForm(initial, action, { slug: "nf" });
+        invalid.delete("csrf");
+        await admin.submit(action, invalid, 403);
+      }
+      await admin.submit(create, adminForm(initial, create, { slug: "nf", access: "write" }));
+      const denied = await admin.read();
+      expect(denied.includes("写开关已关闭")).toBe(true);
+      expect(denied.includes("/admin/team-revoke") || denied.includes("<code class=\"secret-url\">")).toBe(false);
+      expect(h.probeResponses.length).toBe(0);
+      if (writable) await admin.toggle("nf", "on");
+
+      const expected = writable ? NF_TOOLS : NF_READ;
+      const label = "NF <test> \"web\" & CLI";
+      const fields = { slug: "nf", label, access: writable ? "write" : "read" };
+      const selection = adminForm(await admin.read(), check, fields);
+      expect(selection.get("access") === (writable ? "write" : "read")).toBe(true);
+      await admin.submit(check, selection);
+      const checked = await admin.read();
+      expect(checked.includes(`发现 ${expected.length} 个可用工具`)).toBe(true);
+      expect(checked.includes("/admin/team-revoke") || checked.includes("<code class=\"secret-url\">")).toBe(false);
+      const endpoints = Array.from(checked.matchAll(/<code class="oauth-url">([^<]+)<\/code>/g), m => m[1]!);
+      expect(endpoints.length).toBe(2);
+      expect(endpoints[0] === (flat ? "https://mcp-nf.hub.example/mcp" : legacy)).toBe(true);
+      expect(endpoints[1] === `${base.origin}/mcp/nf`).toBe(true);
+      if (flat) {
+        const report = /<section class="endpoint-report[^"]*"[\s\S]*?<\/section>/.exec(checked)?.[0];
+        expect(report?.includes(legacy)).toBe(false);
+        expect(checked.includes(legacy)).toBe(true);
+      }
+      const verifyProbes = () => {
+        expect(h.probeResponses.length).toBe(9);
+        expect(h.probeResponses.every(probe => probe.anonymous)).toBe(true);
+        for (const endpoint of endpoints) {
+          const { host } = new URL(endpoint);
+          const responses = h.probeResponses.filter(probe => probe.host === host);
+          const stages = ["GET as 200", "GET prm 200", "POST oauth 401", "POST team 404"];
+          if (host !== base.host) stages.push("GET root 200");
+          expect(responses.map(probe => probe.result).sort()).toEqual(stages.sort());
+        }
+        h.probeResponses.length = 0;
+        expect(upstream.activeSessionCount()).toBe(0);
+      };
+      verifyProbes();
+      const confirmed = adminForm(checked, create, {});
+      expect(confirmed.get("slug") === "nf").toBe(true);
+      expect(confirmed.get("access") === selection.get("access")).toBe(true);
+      // HTMLRewriter returns raw attribute text, while a browser submits the decoded value.
+      expect(confirmed.get("label") === Bun.escapeHTML(label)).toBe(true);
+      confirmed.set("label", label);
+      await admin.submit(create, confirmed);
+      const generated = await admin.read();
+      expect(generated.includes(Bun.escapeHTML(label)) && !generated.includes(label)).toBe(true);
+      verifyProbes();
+      const team = Array.from(generated.matchAll(/<code class="secret-url">([^<]+)<\/code>/g), m => m[1]!);
+      expect(team.length).toBe(2);
+      const secret = team[0]!.split("/").at(-1)!;
+      expect(/^[A-Za-z0-9_-]{24,}$/.test(secret) && team.every((url, i) => url === `${endpoints[i]}/s/${secret}`)).toBe(true);
+      const refreshed = await admin.read();
+      expect(refreshed.includes(secret)).toBe(false);
+
+      if (flat) {
+        const headers = { authorization: `Bearer ${existing}` };
+        for (const endpoint of endpoints) expect((await h.gatewayFetch(endpoint, { headers })).status).toBe(401);
+        await listCatalog(h, legacy, NF_READ, { bearer: existing! });
+        endpoints.push(legacy);
+        team.push(`${legacy}/s/${secret}`);
+      }
+      for (const [i, endpoint] of endpoints.entries()) {
+        await checkDiscovery(h, endpoint, writable);
+        const token = await listCatalog(h, endpoint, expected, writable ? "mcp:read mcp:write" : "mcp:read");
+        expect(!!token).toBe(true);
+        const headers = { authorization: `Bearer ${token}` };
+        for (const other of [...endpoints.filter(other => other !== endpoint), `${publicOrigin}/mcp/cloud`]) {
+          expect((await h.gatewayFetch(other, { headers })).status).toBe(401);
+        }
+        if (writable) await listCatalog(h, endpoint, NF_READ, "mcp:read");
+        await listCatalog(h, team[i]!, expected, undefined, team.filter((_, j) => j !== i));
+        const wrong = team[i]!.replace(secret, crypto.randomUUID().replaceAll("-", ""));
+        expect((await h.gatewayFetch(wrong)).status).toBe(404);
+        expect((await admin.read()).includes(token!)).toBe(false);
+      }
+      const revoke = "/admin/team-revoke";
+      await admin.submit(revoke, adminForm(refreshed, revoke, {}));
+      for (const url of team) expect((await h.gatewayFetch(url)).status).toBe(404);
+      expect(upstream.seenHeaders.every(headers => !headers.authorization && !headers.cookie && !JSON.stringify(headers).includes(secret))).toBe(true);
+      expect(upstream.activeSessionCount()).toBe(0);
+      expect(upstream.toolCalls()).toBe(0);
+    }, 30_000);
+  }
+
+  test("NF readiness: a sibling hot-registers and disappears without restarting or disturbing an existing grant", async () => {
+    const h = createE2EHarness(GEMINI_REDIRECT_URI, undefined, FLAT_ORIGIN);
+    const nf = isolatedCatalog(h, "nf", NF_TOOLS, NF_READ);
+    const previous = "https://nf.mcp.hub.example/mcp";
+    const token = await listCatalog(h, previous, NF_READ, "mcp:read");
+    const admin = await loginAdmin(h);
+    const create = "/admin/team-create";
+    await admin.submit(create, adminForm(await admin.read(), create, { slug: "nf", access: "read" }));
+    const initial = /<code class="secret-url">([^<]+)<\/code>/.exec(await admin.read())?.[1];
+    const legacyTeam = initial!.replace("mcp-nf.hub.example", "nf.mcp.hub.example");
+    expect(legacyTeam.startsWith(`${previous}/s/`)).toBe(true);
+    await listCatalog(h, legacyTeam, NF_READ);
+    const slug = "test-" + crypto.randomUUID().slice(0, 8);
+    const endpoint = `https://mcp-${slug}.hub.example/mcp`;
+    expect((await h.gatewayFetch(endpoint)).status).toBe(404);
+    const added = startCloudStreamableUpstream(["lookup", "not_allowlisted"]);
+    const next = structuredClone(nf.registry);
+    next.servers[slug] = {
+      label: slug, location: "cloud", transport: "streamable-http", mode: "virtual",
+      targetUrl: `${added.origin}/mcp`, allowedTools: ["lookup"],
+    };
+    h.writeRegistryAtomic(next);
+    await checkDiscovery(h, endpoint, false);
+    const check = "/admin/endpoint-check";
+    await admin.submit(check, adminForm(await admin.read(), check, { slug, access: "read" }));
+    const checked = await admin.read();
+    const selected = /<code class="oauth-url">([^<]+)<\/code>/.exec(checked)?.[1];
+    expect(selected === endpoint).toBe(true);
+    const grant = await listCatalog(h, selected!, ["lookup"], "mcp:read");
+    await admin.submit(create, adminForm(checked, create, {}));
+    const team = /<code class="secret-url">([^<]+)<\/code>/.exec(await admin.read())?.[1];
+    expect(team?.startsWith(`${endpoint}/s/`)).toBe(true);
+    await listCatalog(h, team!, ["lookup"]);
+    const headers = { authorization: `Bearer ${token}` };
+    expect((await h.gatewayFetch(endpoint, { headers })).status).toBe(401);
+    expect((await h.gatewayFetch(team!.replace(`mcp-${slug}.`, "mcp-nf."))).status).toBe(404);
+    h.writeRegistryAtomic(nf.registry);
+    expect((await h.gatewayFetch(endpoint, { headers: { authorization: `Bearer ${grant}` } })).status).toBe(404);
+    expect((await h.gatewayFetch(team!)).status).toBe(404);
+    await listCatalog(h, previous, NF_READ, { bearer: token! });
+    await listCatalog(h, legacyTeam, NF_READ);
+    await listCatalog(h, initial!, NF_READ);
+    expect(added.toolCalls() + nf.toolCalls()).toBe(0);
+  }, 30_000);
+
+  for (const [subdomain, stage] of [[false, "prm"], [true, "root"], [true, "as"]] as const) {
+    test(`NF readiness: read-only ${stage} metadata blocks only its own write route`, async () => {
+      const base = new URL(PUBLIC_ORIGIN);
+      const sub = `${base.protocol}//nf.${base.host}`;
+      const prm = "/.well-known/oauth-protected-resource";
+      const path = stage === "as" ? "/.well-known/oauth-authorization-server" : stage === "root" ? prm : `${prm}/mcp/nf`;
+      const h = createE2EHarness(GEMINI_REDIRECT_URI, new URL(path, subdomain ? sub : base));
+      const upstream = isolatedCatalog(h, "nf", NF_TOOLS, NF_READ);
+      const admin = await loginAdmin(h);
+      await admin.toggle("nf", "on");
+      const action = "/admin/endpoint-check";
+      for (const access of ["read", "write"]) {
+        await admin.submit(action, adminForm(await admin.read(), action, { slug: "nf", access }));
+        const page = await admin.read();
+        const valid = subdomain ? `${PUBLIC_ORIGIN}/mcp/nf` : `${sub}/mcp`;
+        const urls = Array.from(page.matchAll(/<code class="oauth-url">([^<]+)<\/code>/g), m => m[1]!);
+        expect(urls.length).toBe(access === "write" ? 1 : 2);
+        expect(urls.includes(valid)).toBe(true);
+        expect(page.match(/class="status ok"/g)?.length).toBe(access === "write" ? 2 : 4);
+        expect(page.includes("/admin/team-revoke")).toBe(false);
+      }
+      expect(upstream.toolCalls()).toBe(0);
+    }, 30_000);
+  }
+
+  for (const [slug, total, readable] of [["nf-7791", 5, 0], ["mobile", 34, 3], ["xhs", 2, 2]] as const) {
+    test(`NF readiness: ${slug} retains its own ${total}/${readable} catalog policy`, async () => {
+      const h = createE2EHarness();
+      const all = Array.from({ length: total }, (_, i) => `fixture_${i}`);
+      const read = all.slice(0, readable);
+      const upstream = isolatedCatalog(h, slug, all, read);
+      const admin = await loginAdmin(h);
+      const endpoint = `${PUBLIC_ORIGIN}/mcp/${slug}`;
+      await listCatalog(h, endpoint, read, "mcp:read");
+      await admin.toggle(slug, "on");
+      await listCatalog(h, endpoint, all, "mcp:read mcp:write");
+      await listCatalog(h, endpoint, read, "mcp:read");
+      expect(upstream.toolCalls()).toBe(0);
+      const flat = createE2EHarness(GEMINI_REDIRECT_URI, undefined, FLAT_ORIGIN);
+      const other = isolatedCatalog(flat, slug, all, read);
+      const sibling = `https://mcp-${slug}.hub.example/mcp`;
+      await listCatalog(flat, sibling, read, "mcp:read");
+      await (await loginAdmin(flat)).toggle(slug, "on");
+      await listCatalog(flat, sibling, all, "mcp:read mcp:write");
+      await listCatalog(flat, `${FLAT_ORIGIN}/mcp/${slug}`, read, "mcp:read");
+      expect(other.toolCalls()).toBe(0);
+    }, 30_000);
+  }
+
+  test("Gemini Google DCR discovers virtual mobile without reinitializing an unknown session", async () => {
+    const h = createE2EHarness("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567");
+    h.initialRegistry.servers.mobile = { ...h.initialRegistry.servers.paper!, mode: "virtual" };
+    h.writeRegistryAtomic(h.initialRegistry);
+    const endpoint = `${PUBLIC_ORIGIN}/mcp/mobile`;
+    const state = await h.issueTokenOnly(endpoint, "mcp:read mcp:write");
+    const discover = (url: string, token: string, sid?: string, version?: string) => h.gatewayFetch(url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`, "content-type": "application/json",
+        ...(version && { "mcp-protocol-version": version }),
+        ...(sid && { "mcp-session-id": sid }),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const token = state.currentTokens()!.access_token;
+    const response = await discover(`${endpoint}?client=gemini`, token, "unknown", "2025-06-18");
+    expect(response.status).toBe(200);
+    const original = response.headers.get("mcp-session-id")!;
+    expect(original).toBeTruthy();
+    expect(original).not.toBe("unknown");
+    expect(response.headers.get("mcp-protocol-version")).toBe("2025-06-18");
+    expect(await response.json()).toMatchObject({ id: 1, result: { tools: [{ name: "echo" }] } });
+    const reader = (await h.issueTokenOnly(endpoint)).currentTokens()!.access_token;
+    const next = await discover(endpoint, reader, original, "2025-06-18");
+    const assigned = next.headers.get("mcp-session-id")!;
+    expect(next.status).toBe(200);
+    expect(assigned).toBeTruthy();
+    expect(assigned).not.toBe(original);
+    expect((await discover(endpoint, reader, assigned)).status).toBe(200);
+    expect((await discover(endpoint, reader, undefined, "unsupported")).status).toBe(400);
+    expect((await discover(endpoint, reader, assigned, "2025-03-26")).status).toBe(400);
+    expect((await discover(endpoint, "invalid", original)).status).toBe(401);
+    const unbound = await discover(endpoint, reader);
+    expect(unbound.status).toBe(200);
+    expect(unbound.headers.get("mcp-protocol-version")).toBe(LATEST_PROTOCOL_VERSION);
+    const fresh = unbound.headers.get("mcp-session-id")!;
+    expect(fresh).toBeTruthy();
+    expect([original, assigned]).not.toContain(fresh);
+    for (const [sid, owner] of [[original, token], [assigned, reader], [fresh, reader]]) {
+      expect((await h.gatewayFetch(endpoint, {
+        method: "DELETE", headers: { authorization: `Bearer ${owner}`, "mcp-session-id": sid },
+      })).status).toBe(200);
+    }
+    const sub = "https://mobile.hub.example/mcp";
+    const subToken = (await h.issueTokenOnly(sub)).currentTokens()!.access_token;
+    expect((await discover(sub, subToken, "unknown")).status).toBe(404);
+  });
+
+  test("Gemini query and client name cannot enable mobile discovery for an ordinary DCR", async () => {
+    const h = createE2EHarness();
+    h.initialRegistry.servers.mobile = { ...h.initialRegistry.servers.paper!, mode: "virtual" };
+    h.writeRegistryAtomic(h.initialRegistry);
+    const endpoint = `${PUBLIC_ORIGIN}/mcp/mobile`;
+    const token = (await h.issueTokenOnly(endpoint)).currentTokens()!.access_token;
+    for (const sid of [undefined, "unknown"]) {
+      const response = await h.gatewayFetch(`${endpoint}?client=gemini`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "Gemini",
+          ...(sid && { "mcp-session-id": sid }),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(response.status).toBe(sid ? 404 : 400);
+      expect(response.headers.has("mcp-session-id")).toBe(false);
+    }
+  });
+
   test("enforces Host authority, CORS preflight, Origin isolation, 64 KiB OAuth/Admin and 1 MiB MCP streaming body caps", async () => {
     const h = createE2EHarness();
 
     // Unrecognized Host header fails closed with 400 over real TLS
     const badHost = await fetch(`https://${LOOPBACK}:${h.gatewayHttps.port}/mcp/paper`, {
       headers: { host: "evil.example" },
-      tls: { rejectUnauthorized: false },
+      tls: { ca: TLS_CERT, rejectUnauthorized: true, serverName: "hub.example" },
     });
     expect(badHost.status).toBe(400);
 
@@ -534,7 +990,7 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
       method: "POST",
       headers: { host: "hub.example", "content-type": "application/json" },
       body: chunkedStream(70 * 1024),
-      tls: { rejectUnauthorized: false, serverName: "hub.example" },
+      tls: { ca: TLS_CERT, rejectUnauthorized: true, serverName: "hub.example" },
     });
     expect(tooBigOAuth.status).toBe(413);
 
@@ -558,7 +1014,7 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
         accept: "application/json, text/event-stream",
       },
       body: chunkedStream(1150 * 1024),
-      tls: { rejectUnauthorized: false, serverName: "hub.example" },
+      tls: { ca: TLS_CERT, rejectUnauthorized: true, serverName: "hub.example" },
     });
     expect(tooBigMcp.status).toBe(413);
   }, 30_000);
@@ -946,11 +1402,25 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
       ({ html, dashCsrf } = await readDashboard());
     }
 
+    async function expectChallenge(endpoint: string, scope: string) {
+      const { origin, pathname } = new URL(endpoint);
+      const res = await h.gatewayFetch(endpoint);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toBe(
+        `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${pathname}", scope="${scope}"`,
+      );
+    }
+    const cloudUrl = `${PUBLIC_ORIGIN}/mcp/cloud`;
+    await expectChallenge(cloudUrl, "mcp:read mcp:write");
+
     // Enabling write only on workspace still strictly returns HTTP 403 until source server "cloud" also enables write
     await toggleSwitch("workspace", "write", "on");
     await expectWriteBlocked403("blocked-half");
 
     await toggleSwitch("cloud", "write", "on");
+    await expectChallenge(cloudUrl, "mcp:read mcp:write");
+    await expectChallenge(`${PUBLIC_ORIGIN}/mcp/workspace`, "mcp:read mcp:write");
+    await expectChallenge("https://cloud.hub.example/mcp", "mcp:read mcp:write");
     expect((await bundleConn.client.listTools()).tools.map((t) => t.name)).toContain("cloud_publish");
     const pubRes = await bundleConn.client.callTool({ name: "cloud_publish", arguments: { title: "approved" } });
     expect(JSON.parse((pubRes.content as Array<{ text: string }>)[0]!.text)).toEqual({
@@ -970,11 +1440,34 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
       "cloud_publish",
     ]);
 
+    // An open Gemini consent page must respect the live admin switch at approval time.
+    const redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-0123456789abcdef01234567";
+    const dcr = await h.gatewayFetch(`${PUBLIC_ORIGIN}/oauth/register`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [GEMINI_REDIRECT_URI, redirect_uri], token_endpoint_auth_method: "client_secret_post" }),
+    });
+    expect(dcr.status).toBe(201);
+    const { client_id } = await dcr.json() as { client_id: string };
+    const qs = new URLSearchParams({
+      client_id, redirect_uri, response_type: "code", resource: PUBLIC_ORIGIN,
+      code_challenge_method: "S256", code_challenge: createHash("sha256").update("v".repeat(64)).digest("base64url"),
+    });
+    const consent = await h.gatewayFetch(`${PUBLIC_ORIGIN}/oauth/authorize?${qs}`);
+    expect(consent.status).toBe(200);
+    const cookie = assertHostSecureCookie(consent, "__Host-hub-oauth", "Lax");
+    const csrf = /name="csrf" value="([^"]+)"/.exec(await consent.text())![1]!;
+    const approve = () => h.gatewayFetch(`${PUBLIC_ORIGIN}/oauth/authorize`, {
+      method: "POST", headers: { cookie, origin: PUBLIC_ORIGIN },
+      body: new URLSearchParams({ csrf, password: ADMIN_PASSWORD, decision: "approve", slug: "workspace" }),
+    });
+
     // Disabling endpoint in Admin UI hides it with 404; re-enabling restores 200
     await toggleSwitch("workspace", "enabled", "off");
     expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp/workspace`)).status).toBe(404);
+    expect(await (await approve()).json()).toEqual({ error: "invalid_target" });
     await toggleSwitch("workspace", "enabled", "on");
     expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp/workspace`)).status).toBe(200);
+    expect((await approve()).status).toBe(302);
 
     // Revoke OAuth grant from Admin UI -> active Bearer token immediately fails with 401
     const grantId = /action="\/admin\/revoke"[\s\S]*?name="id" value="([^"]+)"/.exec(html)?.[1];
@@ -1000,21 +1493,30 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }),
     });
     expect(afterRevoke.status).toBe(401);
+
+    // The challenge is only a hint; explicitly read-only grants cannot use a write tool.
+    const readOnly = await h.connectAuthenticatedClient(cloudUrl, "mcp:read");
+    expect(readOnly.oauthState.currentTokens()!.scope).toBe("mcp:read");
+    expect((await readOnly.client.listTools()).tools.map(t => t.name)).toEqual(["search"]);
+    await expect(readOnly.client.callTool({ name: "publish", arguments: { title: "read-only" } })).rejects.toMatchObject({ code: 403 });
+    await toggleSwitch("paper", "write", "on");
+    await expectChallenge(`${PUBLIC_ORIGIN}/mcp/paper`, "mcp:read mcp:write");
+    updated.servers.cloud!.allowedTools = ["search"];
+    h.writeRegistryAtomic(updated);
+    await expectChallenge(cloudUrl, "mcp:read mcp:write");
+    h.writeRegistryAtomic(h.initialRegistry);
+    await expectChallenge(cloudUrl, "mcp:read mcp:write");
+    await toggleSwitch("cloud", "write", "off");
+    await expectChallenge(cloudUrl, "mcp:read mcp:write");
   }, 30_000);
 
   test("supports Gemini Team secret-path unauthenticated endpoints, OAuth 2.0 client_credentials & non-PKCE scoped routes, and Accept header normalization", async () => {
     const h = createE2EHarness();
 
     // 1. Log into /admin and dynamically mint a Team secret-path endpoint for "workspace" bundle (write scope)
-    const loginPage = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`);
-    const csrfCookie = assertHostSecureCookie(loginPage, "__Host-hub-admin-csrf", "Strict");
-    const loginCsrf = /name="csrf" value="([^"]+)"/.exec(await loginPage.text())![1]!;
-    const loginRes = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin/login`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", cookie: csrfCookie, origin: PUBLIC_ORIGIN },
-      body: new URLSearchParams({ csrf: loginCsrf, password: ADMIN_PASSWORD }),
-    });
-    const sessionCookie = assertHostSecureCookie(loginRes, "__Host-hub-admin", "Strict");
+    const { sessionCookie, toggle } = await loginAdmin(h);
+    await toggle("workspace", "on");
+    await toggle("cloud", "on");
 
     async function readDash() {
       const res = await h.gatewayFetch(`${PUBLIC_ORIGIN}/admin`, { headers: { cookie: sessionCookie } });
@@ -1031,16 +1533,22 @@ describe("MCP Hub end-to-end integration (real HTTPS TLS)", () => {
     expect(createTeamRes.status).toBe(303);
 
     dash = await readDash();
+    expect(dash.html.includes("paper：")).toBe(false);
+    expect(dash.html.includes("cloud：")).toBe(false);
+    expect(dash.html.includes("legacy：")).toBe(false);
+    expect(dash.html.includes("发现 4 个可用工具")).toBe(true);
     const pathSecretMatch = /https:\/\/hub\.example\/mcp\/workspace\/s\/([A-Za-z0-9_-]{24,})/.exec(dash.html);
     expect(pathSecretMatch).toBeTruthy();
     const secretUrlPath = pathSecretMatch![0];
     const secretToken = pathSecretMatch![1]!;
     const secretUrlSub = `https://workspace.hub.example/mcp/s/${secretToken}`;
-    expect(dash.html).toContain(secretUrlSub);
+    expect(dash.html.includes(secretUrlSub)).toBe(true);
+    await toggle("cloud", "off");
+    await toggle("workspace", "off");
 
     // Refreshing /admin never exposes the raw token again
     dash = await readDash();
-    expect(dash.html).not.toContain(secretToken);
+    expect(dash.html.includes(secretToken)).toBe(false);
 
     // Standard /mcp/workspace still enforces 401 OAuth; metadata and wrong/cross-slug secret paths return 404
     expect((await h.gatewayFetch(`${PUBLIC_ORIGIN}/mcp/workspace`, {

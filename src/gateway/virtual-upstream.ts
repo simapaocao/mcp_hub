@@ -5,8 +5,33 @@ import type { createProxy } from "./proxy-http";
 import { isSse, object, toolName, type Fields, type RpcId } from "./virtual-protocol";
 
 export class UpstreamError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly missingSession = false) {
     super(status === 404 ? "Session not found" : "Upstream unavailable");
+  }
+}
+
+// Bridge route failures can also be 404. Only its small JSON-RPC session error permits a retry.
+async function missingBridgeSession(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) return false;
+  try {
+    if (!/^application\/json\s*(?:;|$)/i.test(response.headers.get("content-type") ?? "")) return false;
+    const bytes = Buffer.alloc(512);
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.byteLength > bytes.length) return false;
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    const rpc: unknown = JSON.parse(bytes.toString("utf8", 0, size));
+    return object(rpc) && rpc.jsonrpc === "2.0" && rpc.id === null && object(rpc.error) &&
+      rpc.error.code === -32000 && rpc.error.message === "Session not found";
+  } catch {
+    return false;
+  } finally {
+    void reader.cancel().catch(() => {});
   }
 }
 
@@ -136,6 +161,10 @@ export class Upstream {
     }
   }
 
+  get hasSession() {
+    return !!this.sessionId;
+  }
+
   enter() {
     this.active += 1;
   }
@@ -195,13 +224,18 @@ export class Upstream {
     return signal;
   }
 
-  async list(signal: AbortSignal) {
+  async list(signal: AbortSignal, detectMissingSession = false) {
     const tools = new Map<string, Fields>();
     const seen = new Set<string>();
     let cursor: string | undefined;
     for (;;) {
       const id = crypto.randomUUID();
       const response = await this.send(signal, { id, method: "tools/list", params: { cursor } });
+      if (detectMissingSession && this.sessionId && response.status === 404) {
+        const missing = await missingBridgeSession(response);
+        signal.throwIfAborted();
+        throw new UpstreamError(404, missing);
+      }
       const page = await resultOf(response, id, signal);
       if (!Array.isArray(page.tools)) throw new UpstreamError(502);
       for (const tool of page.tools) {

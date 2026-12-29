@@ -20,6 +20,7 @@ import {
 } from "lucide";
 import type { IconNode } from "lucide";
 import type { GrantSummary, TeamEndpointSummary } from "../shared/types";
+import type { EndpointStatus } from "./endpoint-probe";
 
 export interface StatusInfo {
   status: number;
@@ -67,12 +68,24 @@ export interface BundleRow {
   status?: StatusInfo;
 }
 
-export interface CreatedTeamEndpoint {
+export interface EndpointCheck {
   slug: string;
   label: string;
-  scopes: string[];
-  pathUrl: string;
-  subdomainUrl: string;
+  access: "read" | "write";
+  enabled: boolean;
+  writable: boolean;
+  at: number;
+  create: boolean;
+  replacedCount?: number;
+  error?: string;
+  toolCount?: number;
+  routes: {
+    kind: "path" | "subdomain";
+    oauth: EndpointStatus;
+    team: EndpointStatus;
+    oauthUrl?: string;
+    teamUrl?: string;
+  }[];
 }
 
 export interface DashboardData {
@@ -81,7 +94,7 @@ export interface DashboardData {
   bundles: BundleRow[];
   grants: GrantSummary[];
   teamEndpoints?: TeamEndpointSummary[];
-  createdTeamEndpoint?: CreatedTeamEndpoint;
+  endpointCheck?: EndpointCheck;
   notice?: string;
 }
 
@@ -114,7 +127,7 @@ const STYLE = `
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: #fff; color: #111827; }
 body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; padding: 16px; }
-.wrap { max-width: 1080px; margin: 0 auto; }
+.wrap { max-width: 1200px; margin: 0 auto; }
 .login { max-width: 340px; margin: 10vh auto 0; border: 1px solid #e5e7eb; border-radius: 10px; padding: 20px; }
 .login h1 { font-size: 16px; }
 .login p { margin: 8px 0 0; font-size: 13px; }
@@ -133,14 +146,22 @@ h2 { font-size: 15px; font-weight: 600; margin: 22px 0 8px; display: flex; align
 .error { border: 1px solid #fecaca; background: #fef2f2; color: #991b1b; padding: 8px 10px; border-radius: 6px; margin-bottom: 12px; }
 .table-wrap { overflow-x: auto; border: 1px solid #e5e7eb; border-radius: 8px; }
 table { width: 100%; border-collapse: collapse; }
-.table-wrap table { min-width: 680px; }
-th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+.table-wrap table { min-width: 760px; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
 tbody tr:last-child td { border-bottom: 0; }
 th { font-size: 12px; font-weight: 600; color: #6b7280; white-space: nowrap; background: #f9fafb; }
-.name { font-weight: 500; }
-.slug { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #6b7280; }
+.col-service { min-width: 176px; max-width: 240px; }
+.col-switch { width: 1%; white-space: nowrap; }
+.col-status { min-width: 152px; white-space: nowrap; }
+.col-action { width: 1%; white-space: nowrap; }
+.name { font-weight: 600; word-break: keep-all; overflow-wrap: break-word; }
+.slug { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #6b7280; margin-top: 2px; }
 .break { word-break: break-all; }
 .tools { display: flex; flex-wrap: wrap; gap: 4px; }
+.tools-summary { font-size: 12px; color: #4b5563; margin-bottom: 5px; }
+details.tools-fold { margin-top: 6px; }
+details.tools-fold summary { cursor: pointer; font-size: 12px; color: #2563eb; user-select: none; }
+details.tools-fold[open] summary { margin-bottom: 6px; }
 .inc { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 4px; }
 .inc:last-child { margin-bottom: 0; }
 .tag { display: inline-flex; align-items: center; font-size: 12px; padding: 1px 6px; border: 1px solid #e5e7eb; border-radius: 4px; background: #f9fafb; white-space: nowrap; }
@@ -165,8 +186,16 @@ button, select, input { font: inherit; }
 .btn.danger:hover { background: #fef2f2; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
 .toolbar input[type=text], .toolbar select { padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; }
-.secret-url { display: block; margin-top: 4px; padding: 6px 8px; border: 1px solid #a7f3d0; border-radius: 4px; background: #fff; color: #111827; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; user-select: all; }
-.switch { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; border: 1px solid #d1d5db; border-radius: 999px; background: #f3f4f6; color: #374151; cursor: pointer; font-size: 12px; white-space: nowrap; }
+.toolbar > * { min-width: 0; max-width: 100%; }
+.endpoint-report { margin-bottom: 16px; padding: 14px 16px; border: 1px solid #d1d5db; border-radius: 10px; background: #f9fafb; font-size: 13px; overflow-wrap: anywhere; }
+.endpoint-report.ok { border-color: #a7f3d0; background: #f0fdf4; }
+.endpoint-report.bad { border-color: #fecaca; background: #fef2f2; }
+.endpoint-report h2 { margin: 0 0 6px; flex-wrap: wrap; }
+.endpoint-report .status { white-space: normal; }
+.endpoint-routes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin: 10px 0; }
+.endpoint-routes > div { min-width: 0; border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; padding: 10px 12px; }
+.secret-url, .oauth-url { display: block; margin-top: 6px; padding: 6px 8px; border: 1px solid #a7f3d0; border-radius: 6px; background: #f9fafb; color: #111827; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; user-select: all; }
+.switch { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; border: 1px solid #d1d5db; background: #f3f4f6; color: #374151; cursor: pointer; font-size: 12px; white-space: nowrap; }
 .switch.on { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
 .switch.write.on { background: #fffbeb; border-color: #fde68a; color: #92400e; }
 .switch:disabled { opacity: .55; cursor: not-allowed; }
@@ -177,6 +206,7 @@ button, select, input { font: inherit; }
 .empty { padding: 12px; color: #6b7280; }
 form.inline { display: inline; margin: 0; }
 @media (max-width: 640px) {
+  .endpoint-routes { grid-template-columns: minmax(0, 1fr); }
   body { padding: 10px; }
   th, td { padding: 6px 8px; }
 }
@@ -241,6 +271,19 @@ function staleToolTag(name: string, write: boolean): string {
   return `<span class="tag stale" title="白名单已配置，但上游当前未返回该工具">${escapeHtml(name)}${write ? " · 写" : ""} · 上游已移除</span>`;
 }
 
+const TOOL_PREVIEW_LIMIT = 6;
+
+function renderFoldableTags(tags: string[], writeCount: number): string {
+  if (!tags.length) return "";
+  if (tags.length <= TOOL_PREVIEW_LIMIT) {
+    return `<div class="tools">${tags.join("")}</div>`;
+  }
+  const readCount = tags.length - writeCount;
+  const preview = tags.slice(0, TOOL_PREVIEW_LIMIT).join("");
+  const rest = tags.slice(TOOL_PREVIEW_LIMIT).join("");
+  return `<div class="tools-summary">共 ${tags.length} 个工具（${readCount} 读 / ${writeCount} 写）</div><div class="tools">${preview}</div><details class="tools-fold"><summary>展开其余 ${tags.length - TOOL_PREVIEW_LIMIT} 个工具</summary><div class="tools">${rest}</div></details>`;
+}
+
 function serverToolsCell(row: ServerRow): string {
   const writeSet = new Set(row.writeTools);
   const probe = row.probe;
@@ -249,25 +292,25 @@ function serverToolsCell(row: ServerRow): string {
   let baseHtml: string;
   if (row.allowedTools === null) {
     if (probe?.ok) {
-      const liveTags = probe.upstreamTools.length
-        ? `<div class="tools" style="margin-top:4px">${probe.upstreamTools.map((tool) => toolTag(tool, writeSet.has(tool))).join("")}</div>`
-        : "";
-      baseHtml = `<span class="muted">未配置工具白名单（全量放行）</span>${liveTags}`;
+      const liveTags = probe.upstreamTools.map((tool) => toolTag(tool, writeSet.has(tool)));
+      const writeCount = probe.upstreamTools.filter((tool) => writeSet.has(tool)).length;
+      const liveBlock = liveTags.length ? `<div style="margin-top:4px">${renderFoldableTags(liveTags, writeCount)}</div>` : "";
+      baseHtml = `<span class="muted">未配置工具白名单（全量放行）</span>${liveBlock}`;
     } else {
       const extra = row.writeTools.length
-        ? `<div class="tools">${row.writeTools.map((tool) => toolTag(tool, true)).join("")}</div>`
+        ? `<div style="margin-top:4px">${renderFoldableTags(row.writeTools.map((tool) => toolTag(tool, true)), row.writeTools.length)}</div>`
         : "";
       baseHtml = `<span class="muted">未配置工具白名单</span>${extra}`;
     }
   } else if (row.allowedTools.length === 0) {
     baseHtml = `<span class="muted">白名单为空</span>`;
   } else {
-    baseHtml = `<div class="tools">${row.allowedTools
-      .map((tool) => {
-        const isStale = upstreamSet !== null && !upstreamSet.has(tool);
-        return isStale ? staleToolTag(tool, writeSet.has(tool)) : toolTag(tool, writeSet.has(tool));
-      })
-      .join("")}</div>`;
+    const tags = row.allowedTools.map((tool) => {
+      const isStale = upstreamSet !== null && !upstreamSet.has(tool);
+      return isStale ? staleToolTag(tool, writeSet.has(tool)) : toolTag(tool, writeSet.has(tool));
+    });
+    const writeCount = row.allowedTools.filter((tool) => writeSet.has(tool)).length;
+    baseHtml = renderFoldableTags(tags, writeCount);
   }
 
   if (!probe) return baseHtml;
@@ -370,12 +413,12 @@ function serversSection(data: DashboardData): string {
     ? data.servers
         .map(
           (row) => `<tr>
-<td><div class="name">${escapeHtml(row.label)}</div><div class="slug">${escapeHtml(row.slug)} · ${escapeHtml(row.transport)} · ${escapeHtml(row.location)}</div></td>
-<td>${switchForm(data.csrf, row.slug, "enabled", row.enabled, row.configEnabled)}</td>
-<td>${switchForm(data.csrf, row.slug, "write", row.writable, row.configEnabled)}</td>
+<td class="col-service"><div class="name">${escapeHtml(row.label)}</div><div class="slug">${escapeHtml(row.slug)} · ${escapeHtml(row.transport)} · ${escapeHtml(row.location)}</div></td>
+<td class="col-switch">${switchForm(data.csrf, row.slug, "enabled", row.enabled, row.configEnabled)}</td>
+<td class="col-switch">${switchForm(data.csrf, row.slug, "write", row.writable, row.configEnabled)}</td>
 <td>${serverToolsCell(row)}</td>
-<td>${statusCell(row.status)}</td>
-<td>${probeForm(data.csrf, row.slug, "探测工具", row.configEnabled)}</td>
+<td class="col-status">${statusCell(row.status)}</td>
+<td class="col-action">${probeForm(data.csrf, row.slug, "探测工具", row.configEnabled)}</td>
 </tr>`,
         )
         .join("")
@@ -392,11 +435,11 @@ function bundlesSection(data: DashboardData): string {
     ? data.bundles
         .map(
           (row) => `<tr>
-<td><div class="name">${escapeHtml(row.label)}</div><div class="slug">${escapeHtml(row.slug)}</div></td>
-<td>${switchForm(data.csrf, row.slug, "enabled", row.enabled, row.configEnabled)}</td>
-<td>${switchForm(data.csrf, row.slug, "write", row.writable, row.configEnabled)}</td>
+<td class="col-service"><div class="name">${escapeHtml(row.label)}</div><div class="slug">${escapeHtml(row.slug)}</div></td>
+<td class="col-switch">${switchForm(data.csrf, row.slug, "enabled", row.enabled, row.configEnabled)}</td>
+<td class="col-switch">${switchForm(data.csrf, row.slug, "write", row.writable, row.configEnabled)}</td>
 <td>${bundleToolsCell(row)}</td>
-<td>${statusCell(row.status)}</td>
+<td class="col-status">${statusCell(row.status)}</td>
 </tr>`,
         )
         .join("")
@@ -439,24 +482,26 @@ function grantsSection(data: DashboardData): string {
 function teamEndpointsSection(data: DashboardData): string {
   const endpoints = data.teamEndpoints ?? [];
   const targets = [
-    ...data.servers.filter((s) => s.configEnabled).map((s) => ({ slug: s.slug, label: `${s.label} (${s.slug})` })),
-    ...data.bundles.filter((b) => b.configEnabled).map((b) => ({ slug: b.slug, label: `${b.label} (${b.slug} · 组合包)` })),
+    ...data.servers.filter(s => s.enabled).map(s => ({ slug: s.slug, label: `${s.label} (${s.slug})` })),
+    ...data.bundles.filter(b => b.enabled).map(b => ({ slug: b.slug, label: `${b.label} (${b.slug} · 组合包)` })),
   ];
   const optionsHtml = targets
-    .map((t) => `<option value="${escapeHtml(t.slug)}">${escapeHtml(t.label)}</option>`)
+    .map((t) => `<option value="${escapeHtml(t.slug)}"${t.slug === data.endpointCheck?.slug ? " selected" : ""}>${escapeHtml(t.label)}</option>`)
     .join("");
+  const draft = data.endpointCheck;
   const createForm = targets.length
-    ? `<form class="toolbar" method="post" action="/admin/team-create" autocomplete="off">
+    ? `<form class="toolbar" method="post" action="/admin/endpoint-check" autocomplete="off">
 <input type="hidden" name="csrf" value="${escapeHtml(data.csrf)}">
 <select name="slug" aria-label="目标端点" required>${optionsHtml}</select>
-<input type="text" name="label" maxlength="64" placeholder="备注名称（默认 Gemini Team）" aria-label="备注名称">
+<input type="text" name="label" maxlength="64" value="${escapeHtml(draft?.label ?? "")}" placeholder="备注名称（默认 Gemini Team，同名将替换旧链接）" aria-label="备注名称">
 <select name="access" aria-label="权限范围">
-<option value="read">只读 (mcp:read)</option>
-<option value="write">读写 (mcp:read + mcp:write)</option>
+<option value="write"${draft?.access !== "read" ? " selected" : ""}>读写 (mcp:read + mcp:write)</option>
+<option value="read"${draft?.access === "read" ? " selected" : ""}>只读 (mcp:read)</option>
 </select>
-<button class="btn" type="submit">${icon(Plus, 14)}<span>生成免鉴权入口</span></button>
+<button class="btn" type="submit">${icon(RefreshCw, 14)}<span>检查入口</span></button>
+<button class="btn" type="submit" formaction="/admin/team-create">${icon(Plus, 14)}<span>生成 Team 密钥入口</span></button>
 </form>`
-    : "";
+    : `<p class="small muted">没有已启用的服务或组合包，暂时无法检查或生成入口。</p>`;
   const rows = endpoints.length
     ? endpoints
         .map((ep) => {
@@ -473,16 +518,17 @@ function teamEndpointsSection(data: DashboardData): string {
 </form>`;
           return `<tr>
 <td class="slug">${escapeHtml(ep.slug)}</td>
-<td>${escapeHtml(ep.label)}</td>
+<td><div>${escapeHtml(ep.label)}</div><div class="slug">#${escapeHtml(ep.id.slice(0, 8))}</div></td>
 <td><div class="tools">${scopes}</div></td>
 <td class="muted small">${escapeHtml(sourceLabel)}</td>
-<td>${action}</td>
+<td class="col-action">${action}</td>
 </tr>`;
         })
         .join("")
-    : `<tr><td colspan="5" class="empty">暂无免鉴权密钥入口</td></tr>`;
+    : `<tr><td colspan="5" class="empty">暂无 Team 密钥入口</td></tr>`;
 
-  return `<h2>${icon(Link2, 16)}<span>Team 免鉴权入口</span><span class="count">${endpoints.length}</span></h2>
+  return `<h2>${icon(Link2, 16)}<span>OAuth 与 Team 入口</span><span class="count">${endpoints.length}</span></h2>
+<p class="small muted">普通 OAuth 优先使用独立子域，其次使用主域路径。Team 以完整地址作为凭据，生成时会重新检查。</p>
 ${createForm}
 <div class="table-wrap"><table>
 <thead><tr><th>端点</th><th>备注</th><th>权限范围</th><th>来源</th><th>操作</th></tr></thead>
@@ -490,20 +536,47 @@ ${createForm}
 </table></div>`;
 }
 
-function createdEndpointBanner(created?: CreatedTeamEndpoint): string {
-  if (!created) return "";
-  return `<div class="notice" role="status">
-<div><strong>已生成 Team 免鉴权入口（${escapeHtml(created.label)} · ${escapeHtml(created.slug)}）</strong> — 请立即复制保存，刷新页面后不再显示完整密钥：</div>
-<div class="small muted">路径模式 URL：</div>
-<code class="secret-url">${escapeHtml(created.pathUrl)}</code>
-<div class="small muted">子域模式 URL：</div>
-<code class="secret-url">${escapeHtml(created.subdomainUrl)}</code>
-</div>`;
+const ENDPOINT_REASONS: Record<EndpointStatus, string> = {
+  ok: "通过", dns: "DNS 解析失败或地址受限", tls: "TLS 证书或握手失败", timeout: "连接超时",
+  protocol: "HTTP 协议异常", redirect: "拒绝重定向", network: "网络连接失败", status: "HTTP 状态异常",
+  challenge: "OAuth 授权挑战不匹配", prm: "资源、发行方或权限范围不匹配", as: "授权服务器元数据或权限范围不匹配",
+  team: "Team 密钥路由未通过校验", origin: "公网域名或协议不符合要求",
+  length: "独立子域超出 DNS 长度限制（mcp- 后最多 59 个字符）",
+};
+
+function endpointReport(check?: EndpointCheck): string {
+  if (!check) return "";
+  const created = check.routes.some(route => route.teamUrl);
+  const outcome = created
+    ? check.replacedCount
+      ? `已重新生成 Team 密钥（${escapeHtml(check.label)}），已自动替换同名旧链接，新地址仅显示一次`
+      : `已生成 Team 密钥（${escapeHtml(check.label)}），完整地址仅显示一次`
+    : check.create ? "未生成 Team 密钥" : "仅检查，未生成密钥";
+  const hasOkRoute = !check.error && check.routes.some(route => route.oauth === "ok");
+  const results = (["oauth", "team"] as const).flatMap(mode => check.routes.map(route => {
+    const status = route[mode];
+    const reason = status !== "ok" ? Object.hasOwn(ENDPOINT_REASONS, status) ? ENDPOINT_REASONS[status] : "检查失败"
+      : check.error ? "工具检查未通过" : mode === "team" && route.oauth !== "ok" ? "同侧 OAuth 检查未通过" : "";
+    const url = mode === "oauth" ? route.oauthUrl : route.teamUrl;
+    const heading = mode === "oauth" ? "普通 OAuth" : "Team 密钥路由";
+    const site = route.kind === "subdomain" ? "独立子域" : "主域路径";
+    const value = url ? `<code class="${mode === "oauth" ? "oauth-url" : "secret-url"}">${escapeHtml(url)}</code>` : "";
+    return `<div><strong>${heading} · ${site}</strong>
+<span class="status ${reason ? "bad" : "ok"}">${icon(reason ? CircleAlert : CircleCheck, 14)}${escapeHtml(reason || "通过")}</span>${value}</div>`;
+  })).join("");
+  return `<section class="endpoint-report ${hasOkRoute ? "ok" : "bad"}" role="status">
+<h2>${icon(Link2, 16)}入口检查 · ${escapeHtml(check.slug)}<span class="muted small">${formatTime(check.at)}</span></h2>
+<div>已配置 · 服务${check.enabled ? "已启用" : "已禁用"} · 写开关${check.writable ? "开" : "关"} · 本次${check.access === "write" ? "申请读写" : "申请只读"}${check.toolCount !== undefined ? ` · 上游发现 ${check.toolCount} 个可用工具` : ""}</div>
+${check.error ? `<div class="status bad">${icon(CircleAlert, 14)}${escapeHtml(check.error)}</div>` : ""}
+<div class="endpoint-routes">${results}</div>
+<strong>${outcome}</strong>
+<div class="small muted">网关检查 HTTPS 和 OAuth 发现，独立子域与主域路径默认请求完整权限（实际写工具受服务写开关控制）。Team 仅检查路由，未验证 Gemini 账号。</div>
+</section>`;
 }
 
 export function renderDashboard(data: DashboardData): string {
   const notice = data.notice ? `<div class="notice" role="status">${escapeHtml(data.notice)}</div>` : "";
-  const created = createdEndpointBanner(data.createdTeamEndpoint);
+  const report = endpointReport(data.endpointCheck);
   const logout = `<form class="inline" method="post" action="/admin/logout">
 <input type="hidden" name="csrf" value="${escapeHtml(data.csrf)}">
 <button class="btn icon" type="submit" title="退出登录" aria-label="退出登录">${icon(LogOut, 16)}</button>
@@ -513,7 +586,7 @@ export function renderDashboard(data: DashboardData): string {
     `<div class="wrap">
 <header class="top"><h1>${icon(ShieldCheck, 18)}<span>MCP Hub 管理后台</span></h1>${logout}</header>
 ${notice}
-${created}
+${report}
 ${serversSection(data)}
 ${bundlesSection(data)}
 ${teamEndpointsSection(data)}

@@ -1,0 +1,15 @@
+# Import inside *.smpc.asia between the /_internal denial and the PWA fallback.
+# log_skip covers access logs only. Verify global error-log redaction before rollout.
+@mcpReserved vars_regexp mcpPrefix {http.request.hostport} ^[mM][cC][pP]-
+route @mcpReserved {
+	log_skip
+	@mcpPublic {
+		vars_regexp mcpAuthority {http.request.hostport} ^[mM][cC][pP]-[A-Za-z0-9]([A-Za-z0-9-]{0,57}[A-Za-z0-9])?[.][sS][mM][pP][cC][.][aA][sS][iI][aA](:443)?$
+		not host mcp-constructor.smpc.asia
+		path /mcp /mcp/s/* /oauth/* /.well-known/*
+	}
+	reverse_proxy @mcpPublic mcp-hub-ingress:17930 {
+		flush_interval -1
+	}
+	respond 404
+}

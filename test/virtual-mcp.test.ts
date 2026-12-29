@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createMcp } from "../src/gateway/virtual-mcp";
+import { failure } from "../src/bridge/session";
 import type { Policy, Principal, Registry, ServerConfig } from "../src/shared/types";
 
 const version = "2025-06-18";
@@ -11,6 +12,7 @@ const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
 const list = { jsonrpc: "2.0", id: 2, method: "tools/list" };
 const call = (name: unknown) => ({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: { q: "private" } } });
 const tool = (name: string) => ({ name, inputSchema: { type: "object" } });
+const expiredSession = () => failure(404, "Session not found");
 
 interface Hit {
   source: string;
@@ -20,7 +22,7 @@ interface Hit {
   params?: Record<string, unknown>;
 }
 
-function fixture(slug: string) {
+function fixture(slug: string, geminiDcr = false) {
   const events: Hit[] = [];
   const audit: Parameters<Policy["record"]>[] = [];
   const writes = new Set<string>();
@@ -36,7 +38,7 @@ function fixture(slug: string) {
   const upstream = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
-      const source = new URL(req.url).pathname.slice(1);
+      const source = new URL(req.url).pathname.split("/").at(-1)!;
       const sid = req.headers.get("mcp-session-id");
       const rpc = req.method === "POST" ? await req.json() as { id: string | number; method: string; params?: Record<string, unknown> } : undefined;
       const method = rpc?.method ?? req.method;
@@ -46,7 +48,7 @@ function fixture(slug: string) {
       const override = await respond.get(`${source}:${method}`)?.(req, rpc);
       if (override) return override;
       if (offline.has(source)) return new Response(null, { status: 503 });
-      if (sid && (!live.has(sid) || expired.has(sid))) return new Response(null, { status: 404 });
+      if (sid && (!live.has(sid) || expired.has(sid))) return expiredSession();
       if (method === "DELETE") {
         live.delete(sid!);
         return new Response(null, { status: 204 });
@@ -103,19 +105,26 @@ function fixture(slug: string) {
       { server: "b", prefix: "b_", tools: ["read"] },
     ] } },
   };
+  if (slug === "mobile") {
+    registry.servers.mobile = {
+      label: slug, location: "bridge", transport: "stdio", mode: "virtual", idleTimeoutMs: 300_000,
+      writeTools: ["write"], allowedTools: ["read", "write", "later"], timeoutMs: 1500,
+    };
+  }
   const admin: Policy = {
     isEnabled: (s) => !disabled.has(s), canWrite: (s) => writes.has(s),
     allowsTool: (s, name) => !blocked.has(`${s}:${name}`), record: (...event) => audit.push(event),
   };
-  const gateway = createMcp({ publicOrigin: issuer, adminPassword: "test", dbPath: ":memory:", registry: () => registry }, admin);
+  const gateway = createMcp({
+    publicOrigin: issuer, adminPassword: "test", dbPath: ":memory:", registry: () => registry,
+    bridgeUrl: upstream.url.origin, bridgeToken: "fixture",
+  }, admin);
   const target = { slug, issuer, resource: `${issuer}/mcp/${slug}` };
-  const auth: Principal = { resource: target.resource, grantId: "grant", clientId: "client", scopes: ["mcp:read"] };
+  const auth: Principal = { resource: target.resource, grantId: "grant", clientId: "client", scopes: ["mcp:read"], geminiDcr };
   async function send(message: unknown, sid?: string, principal = auth, signal?: AbortSignal) {
     const headers = new Headers({ "content-type": "application/json", accept: "application/json, text/event-stream" });
-    if (sid) {
-      headers.set("mcp-session-id", sid);
-      headers.set("mcp-protocol-version", version);
-    }
+    if (sid) headers.set("mcp-session-id", sid);
+    if (sid || slug === "mobile") headers.set("mcp-protocol-version", version);
     const method = message === "GET" || message === "DELETE" ? message : "POST";
     const body = method !== "POST" ? undefined : typeof message === "string" ? message : JSON.stringify(message);
     return gateway.handle(new Request(target.resource, { method, body, headers, signal }), target, principal);
@@ -259,6 +268,213 @@ test("trimmed sessions reject foreign grants, preserve 404 and rebuild without r
   expect(f.events.at(-1)?.sid).not.toBe(old);
   expect(f.events.filter((hit) => hit.method === "initialize")).toHaveLength(2);
   await f.send("DELETE", sid);
+});
+
+test("Gemini mobile discovery isolates grants, tools and upstream sessions, even without a SID", async () => {
+  using f = fixture("mobile", true);
+  f.writes.add("mobile");
+  const old = await f.open();
+  const writer = { ...f.auth, scopes: ["mcp:read", "mcp:write"] };
+  const reader = { ...f.auth, grantId: "new" };
+  const all = { result: { tools: [tool("read"), tool("write"), tool("later")] } };
+  expect(await (await f.send(list, old, writer)).json()).toMatchObject(all);
+  const oldUpstream = f.events.at(-1)!.sid;
+  const before = f.events.length;
+  for (const method of [call("read"), "GET", "DELETE"]) expect((await f.send(method, old, reader)).status).toBe(404);
+  expect((await f.send(list, old, { ...reader, scopes: ["mcp:write"] })).status).toBe(403);
+  expect((await f.send({ jsonrpc: "2.0", method: "tools/list" }, old, reader)).status).toBe(400);
+  expect(f.events).toHaveLength(before);
+  const result = await f.send({ ...list, id: 0 }, old, reader);
+  const fresh = result.headers.get("mcp-session-id")!;
+  expect(fresh).toMatch(/^[a-f0-9-]{36}$/);
+  expect(fresh).not.toBe(old);
+  expect(await result.json()).toEqual({ jsonrpc: "2.0", id: 0, result: { tools: [tool("read"), tool("later")] } });
+  expect(f.events.slice(before).some(e => e.sid === oldUpstream)).toBe(false);
+  const inner = f.events.at(-1)!.sid;
+  expect(inner).not.toBe(fresh);
+  expect((await f.send(call("write"), fresh, reader)).status).toBe(403);
+  expect((await f.send(call("read"), fresh, reader)).status).toBe(200);
+  expect(f.events.at(-1)!.sid).toBe(inner);
+  expect(await (await f.send(list, old, writer)).json()).toMatchObject(all);
+  expect(f.events.at(-1)!.sid).toBe(oldUpstream);
+  const missing = await f.send(list);
+  expect(missing.status).toBe(200);
+  const sid = missing.headers.get("mcp-session-id")!;
+  expect(sid).toBeTruthy();
+  expect([fresh, old]).not.toContain(sid);
+  await f.send("DELETE", fresh, reader);
+  await f.send("DELETE", old);
+  await f.send("DELETE", sid);
+  expect(f.live.size).toBe(0);
+});
+
+test("Gemini mobile expires the old outer SID and reconnects a stale inner SID once, without replaying calls", async () => {
+  using f = fixture("mobile", true);
+  const t = Date.now();
+  using now = spyOn(Date, "now").mockReturnValue(t);
+  const old = await f.open();
+  expect((await f.send(list, old)).status).toBe(200);
+  const previous = f.events.at(-1)!.sid!;
+  now.mockReturnValue(t + 300_001);
+  const renewed = await f.send(list, old);
+  expect(renewed.status).toBe(200);
+  const sid = renewed.headers.get("mcp-session-id")!;
+  expect(sid).not.toBe(old);
+  expect(f.live.has(previous)).toBe(false);
+  for (const method of [call("read"), "GET", "DELETE"]) expect((await f.send(method, old)).status).toBe(404);
+  const expired = f.events.at(-1)!.sid!;
+  f.live.delete(expired);
+  expect((await f.send(list, sid)).status).toBe(200);
+  expect(f.events.at(-1)!.sid).not.toBe(expired);
+  expect(f.events.filter(e => e.method === "initialize")).toHaveLength(3);
+  f.live.clear();
+  expect((await f.send(call("read"), sid)).status).toBe(404);
+  expect(f.events.filter(e => e.method === "tools/call")).toHaveLength(1);
+  expect(f.events.filter(e => e.method === "initialize")).toHaveLength(3);
+  await f.send("DELETE", sid);
+});
+
+test("Gemini mobile does not retry initialization, non-session failures or a second list 404", async () => {
+  using f = fixture("mobile", true);
+  const sid = await f.open();
+  const missing = () => new Response(null, { status: 404 });
+  const count = (method: string) => f.events.filter(e => e.method === method).length;
+  f.respond.set("mobile:initialize", expiredSession);
+  expect((await f.send(list, sid)).status).toBe(404);
+  expect(count("initialize")).toBe(1);
+  f.respond.clear();
+  expect((await f.send(list, sid)).status).toBe(200);
+  f.offline.add("mobile");
+  expect((await f.send(list, sid)).status).toBe(503);
+  expect(count("initialize")).toBe(2);
+  f.offline.clear();
+  expect((await f.send(list, sid)).status).toBe(200);
+  f.respond.set("mobile:tools/list", missing);
+  expect((await f.send(list, sid)).status).toBe(404);
+  expect(count("initialize")).toBe(3);
+  f.respond.clear();
+  expect((await f.send(list, sid)).status).toBe(200);
+  f.respond.set("mobile:tools/list", expiredSession);
+  const calls = count("tools/list");
+  expect((await f.send(list, sid)).status).toBe(404);
+  expect(count("initialize")).toBe(5);
+  expect(count("tools/list")).toBe(calls + 2);
+  await f.send("DELETE", sid);
+});
+
+test("Gemini mobile cleans up failed or aborted implicit discoveries and never retries a fresh list", async () => {
+  for (const abort of [false, true]) {
+    using f = fixture("mobile", true);
+    const deleted = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    f.respond.set("mobile:tools/list", () => {
+      if (abort) controller.abort();
+      return expiredSession();
+    });
+    f.intercept.set("mobile:DELETE", () => deleted.resolve());
+    const response = await f.send(list, "unknown", f.auth, controller.signal);
+    expect(response.status).toBe(abort ? 499 : 404);
+    expect(response.headers.has("mcp-session-id")).toBe(false);
+    await deleted.promise;
+    expect(f.events.filter(e => e.method === "initialize")).toHaveLength(1);
+    expect(f.events.filter(e => e.method === "tools/list")).toHaveLength(1);
+    expect((await f.send(call("read"), "unknown")).status).toBe(404);
+  }
+});
+
+test("Gemini mobile refuses to rebuild after configuration changes or concurrent DELETE", async () => {
+  for (const remove of [false, true]) {
+    using f = fixture("mobile", true);
+    const sid = await f.open();
+    expect((await f.send(list, sid)).status).toBe(200);
+    f.respond.set("mobile:tools/list", async () => {
+      if (remove) await f.send("DELETE", sid);
+      else f.registry.servers.mobile.allowedTools = [];
+      return expiredSession();
+    });
+    expect((await f.send(list, sid)).ok).toBe(false);
+    expect(f.events.filter(e => e.method === "initialize")).toHaveLength(1);
+  }
+});
+
+test("Gemini mobile private recovery obeys the original timeout and outer DELETE", async () => {
+  for (const remove of [true, false]) {
+    using f = fixture("mobile", true);
+    const sid = await f.open();
+    expect((await f.send(list, sid)).status).toBe(200);
+    f.live.clear();
+    const started = Promise.withResolvers<void>();
+    const deleted = Promise.withResolvers<void>();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const deadline = new AbortController();
+    let budgets = 0;
+    using clock = spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+      if (ms === 1500 && ++budgets === 1) return deadline.signal;
+      return timeout(ms);
+    });
+    f.intercept.set("mobile:tools/list", async req => {
+      if (!f.live.has(req.headers.get("mcp-session-id")!)) return;
+      started.resolve();
+      await new Promise<void>(resolve => req.signal.addEventListener("abort", () => resolve(), { once: true }));
+    });
+    f.intercept.set("mobile:DELETE", req => {
+      if (f.live.has(req.headers.get("mcp-session-id")!)) deleted.resolve();
+    });
+    const response = f.send(list, sid);
+    await started.promise;
+    if (remove) expect((await f.send("DELETE", sid)).status).toBe(200);
+    else deadline.abort();
+    expect((await response).ok).toBe(false);
+    await deleted.promise;
+    expect(budgets).toBe(1);
+    expect(f.events.filter(e => e.method === "initialize")).toHaveLength(2);
+    if (remove) expect((await f.send(call("read"), sid)).status).toBe(404);
+  }
+});
+
+test("Gemini mobile cancelling a reconnect never interrupts a concurrent streaming call", async () => {
+  using f = fixture("mobile", true);
+  const sid = await f.open();
+  expect((await f.send(list, sid)).status).toBe(200);
+  f.live.clear();
+  const started = Promise.withResolvers<void>();
+  const deleted = Promise.withResolvers<void>();
+  let pending: string | null;
+  f.intercept.set("mobile:tools/list", async req => {
+    if (!f.live.has(req.headers.get("mcp-session-id")!)) return;
+    pending = req.headers.get("mcp-session-id");
+    started.resolve();
+    await new Promise<void>(resolve => req.signal.addEventListener("abort", () => resolve(), { once: true }));
+  });
+  f.intercept.set("mobile:DELETE", req => {
+    if (req.headers.get("mcp-session-id") === pending) deleted.resolve();
+  });
+  const abort = new AbortController();
+  const discover = f.send(list, sid, f.auth, abort.signal);
+  await started.promise;
+  let finish!: () => void;
+  f.respond.set("mobile:tools/call", () => new Response(new ReadableStream({
+    start(controller) {
+      const send = (msg: object) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(msg)}\n\n`));
+      send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: 1, progress: 1 } });
+      finish = () => {
+        send({ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: "complete" }] } });
+        controller.close();
+      };
+    },
+  }), { headers: { "content-type": "text/event-stream" } }));
+  const callResponse = await f.send(call("read"), sid);
+  const reader = callResponse.body!.pipeThrough(new TextDecoderStream()).getReader();
+  expect((await reader.read()).value).toContain("notifications/progress");
+  abort.abort();
+  expect((await discover).status).toBe(499);
+  await deleted.promise;
+  expect(f.events.filter(e => e.method === "tools/call")).toHaveLength(1);
+  expect(f.events.find(e => e.method === "tools/call")!.sid).not.toBe(pending!);
+  finish();
+  expect((await reader.read()).value).toContain("complete");
+  await f.send("DELETE", sid);
+  expect(f.live.size).toBe(0);
 });
 
 test("partial failure retains healthy tools and missing or ambiguous routes fail closed", async () => {

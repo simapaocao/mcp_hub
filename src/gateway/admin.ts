@@ -7,12 +7,14 @@ import {
   renderDashboard,
   renderLoginPage,
   type BundleRow,
-  type CreatedTeamEndpoint,
   type DashboardData,
+  type EndpointCheck,
   type ProbeInfo,
   type ServerRow,
   type StatusInfo,
 } from "./admin-ui";
+import { registeredTarget, serviceOrigins, SLUG } from "./authority";
+import { probeEndpoints, type EndpointProbe } from "./endpoint-probe";
 import { createProxy } from "./proxy-http";
 import { probeUpstreamTools, UpstreamError } from "./virtual-upstream";
 
@@ -32,10 +34,10 @@ export interface Admin extends Policy {
 
 const BODY_LIMIT = 64 * 1024;
 const SESSION_MS = 8 * 60 * 60 * 1000;
+const ENDPOINT_RESULT_MS = 60_000;
 const LOGIN_WINDOW_MS = 60_000;
 const LOGIN_MAX_FAILURES = 30;
 const AUDIT_KEEP = 1000;
-const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const HTML_HEADERS: Record<string, string> = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
@@ -50,7 +52,13 @@ const HTML_HEADERS: Record<string, string> = {
 interface Session {
   expiresAt: number;
   csrf: string;
-  createdEndpoint?: CreatedTeamEndpoint;
+  checking?: boolean;
+  endpoint?: {
+    key: string;
+    check: EndpointCheck;
+    created?: { id: string; secret: string };
+    timer: ReturnType<typeof setTimeout>;
+  };
   notice?: string;
 }
 
@@ -96,6 +104,19 @@ const digestBuffer = (value: string) => createHash("sha256").update(value, "utf8
 
 function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(digestBuffer(a), digestBuffer(b));
+}
+
+function clearEndpoint(session: Session): void {
+  if (!session.endpoint) return;
+  clearTimeout(session.endpoint.timer);
+  session.endpoint = undefined;
+}
+
+function expireEndpoint(session: Session): void {
+  session.notice = session.endpoint?.created
+    ? "Team 密钥显示已过期，请吊销未领取的入口并重新生成"
+    : "入口检查结果已过期，请重新检查";
+  clearEndpoint(session);
 }
 
 function safeMethod(method: unknown): string {
@@ -190,7 +211,9 @@ function probeErrorText(cause: unknown, config: ServerConfig, options: GatewayOp
   return "上游探测失败";
 }
 
-export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?: AdminProber): Admin {
+export function createAdmin(
+  options: GatewayOptions, oauth: AdminOAuth, prober?: AdminProber, endpointProbe: EndpointProbe = probeEndpoints,
+): Admin {
   if (typeof options.adminPassword !== "string" || !options.adminPassword.trim()) {
     throw new Error("HUB_ADMIN_PASSWORD is required");
   }
@@ -386,9 +409,11 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
     const session = sessions.get(key);
     if (!session) return undefined;
     if (session.expiresAt <= Date.now()) {
+      clearEndpoint(session);
       sessions.delete(key);
       return undefined;
     }
+    if (session.endpoint && Date.now() - session.endpoint.check.at >= ENDPOINT_RESULT_MS) expireEndpoint(session);
     return session;
   }
 
@@ -503,11 +528,28 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
       grants = [];
     }
     const isHead = req.method.toUpperCase() === "HEAD";
-    const createdTeamEndpoint = isHead ? undefined : session.createdEndpoint;
-    const notice = isHead ? undefined : session.notice;
+    let endpointCheck: EndpointCheck | undefined;
+    let notice = isHead ? undefined : session.notice;
     if (!isHead) {
-      session.createdEndpoint = undefined;
+      const pending = session.endpoint;
+      clearEndpoint(session);
       session.notice = undefined;
+      if (pending) {
+        const { key, check, created } = pending;
+        if (endpointState(check.slug)?.key !== key) {
+          notice = created ? "配置或开关已变化，请吊销未领取的入口并重新生成" : "入口配置或开关已变化，请重新检查";
+        } else {
+          endpointCheck = check;
+          const preferred = serviceOrigins(base, check.slug)?.preferred;
+          // Only the first authenticated GET can construct URLs for verified routes.
+          for (const route of check.routes) {
+            if (check.error || route.oauth !== "ok") continue;
+            if (route.kind === "subdomain" && !preferred) continue;
+            route.oauthUrl = route.kind === "subdomain" ? `${preferred}/mcp` : `${base.origin}/mcp/${check.slug}`;
+            if (created && route.team === "ok") route.teamUrl = `${route.oauthUrl}/s/${created.secret}`;
+          }
+        }
+      }
     }
     const data: DashboardData = {
       csrf: session.csrf,
@@ -515,7 +557,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
       bundles,
       grants,
       teamEndpoints: listTeamEndpoints(),
-      createdTeamEndpoint,
+      endpointCheck,
       notice,
     };
     return html(200, renderDashboard(data));
@@ -565,6 +607,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
     if ([...form.keys()].some((key) => key !== "csrf")) return plain(400, "无效的登出表单");
     if (!safeEqual(form.get("csrf") ?? "", session.csrf)) return plain(403, "CSRF 校验失败");
     const values = cookies(req, sessionCookie);
+    clearEndpoint(session);
     if (values.length === 1 && values[0]) sessions.delete(hash(values[0]));
     return redirect("/admin", [serializeCookie(sessionCookie, "", 0)]);
   }
@@ -604,29 +647,130 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
     return redirect("/admin");
   }
 
-  function createTeamEndpoint(session: Session, form: URLSearchParams): Response {
+  // Bind each check to its target and sources without saving upstream credentials.
+  function endpointState(slug: string) {
+    const registry = options.registry();
+    const target = registeredTarget(registry, slug);
+    if (!target) return;
+    const { servers } = registry;
+    const bundle = "include" in target ? target : undefined;
+    const names = bundle ? [...new Set(bundle.include.map(item => item.server))] : [slug];
+    const enabled = isEnabled(slug);
+    const writable = canWrite(slug);
+    const sources = names.map(name => ({
+      name,
+      config: Object.hasOwn(servers, name) ? servers[name] : undefined,
+      enabled: isEnabled(name),
+      writable: canWrite(name),
+      tools: bundle?.include.filter(item => item.server === name).flatMap(item => item.tools),
+    }));
+    const key = hash(JSON.stringify({ bundle, enabled, writable, sources }));
+    return { key, enabled, writable, sources };
+  }
+
+  async function discoverTools(
+    sources: NonNullable<ReturnType<typeof endpointState>>["sources"], write: boolean, signal: AbortSignal,
+  ): Promise<{ error?: string; toolCount?: number }> {
+    const results = await Promise.all(sources.map(async ({ name, config, tools, writable }) => {
+      if (!config) return { error: "组合包缺少来源服务" };
+      const isWrite = (tool: string) => config.writeTools?.includes(tool) ?? false;
+      const expected = (tools ?? config.allowedTools)?.filter(tool =>
+        (!config.allowedTools || config.allowedTools.includes(tool)) && (write || !isWrite(tool)));
+      if (expected?.length === 0) return { count: 0, writes: 0 };
+      try {
+        const upstream = new Set(await executeProbe(name, signal));
+        const visible = expected ?? [...upstream].filter(tool => write || !isWrite(tool));
+        if (visible.some(tool => !upstream.has(tool))) return { error: `${name}：上游缺少已配置的工具` };
+        const writes = visible.filter(isWrite).length;
+        if (writes && !writable) return { error: `${name}：来源服务的写开关已关闭` };
+        return { count: visible.length, writes };
+      } catch (cause) {
+        return { error: `${name}：${probeErrorText(cause, config, options)}` };
+      }
+    }));
+    const error = results.find(result => result.error)?.error;
+    if (error) return { error };
+    const toolCount = results.reduce((total, result) => total + (result.count ?? 0), 0);
+    if (!toolCount) return { error: "当前权限下没有可用工具" };
+    if (write && !results.some(result => result.writes)) return { error: "未发现可用的写工具" };
+    return { toolCount };
+  }
+
+  async function checkEndpoint(req: Request, session: Session, form: URLSearchParams, create: boolean): Promise<Response> {
     if ([...form.keys()].some((key) => !["csrf", "slug", "label", "access"].includes(key))) {
       return plain(400, "无效的操作表单");
     }
     if (!safeEqual(form.get("csrf") ?? "", session.csrf)) return plain(403, "CSRF 校验失败");
     const slug = form.get("slug") ?? "";
     if (!SLUG.test(slug)) return plain(400, "无效的端点标识");
-    const found = findConfig(slug);
-    if (!found) return plain(404, "未知的服务或组合包");
-    if (found.config.enabled === false) return plain(409, "配置中已禁用，不能创建入口");
+    const state = endpointState(slug);
+    if (!state) return plain(404, "未知的服务或组合包");
+    if (!state.enabled) return plain(409, "服务或组合包已禁用，无法检查或生成入口");
     const rawLabel = (form.get("label") ?? "").trim();
     if (rawLabel.length > 64 || /[\x00-\x1f\x7f]/.test(rawLabel)) return plain(400, "无效的备注名称");
-    const label = rawLabel || "Gemini Team";
-    const access = form.get("access") ?? "read";
+    const label = create ? rawLabel || "Gemini Team" : rawLabel;
+    const access = form.get("access") ?? (state.writable ? "write" : "read");
     if (access !== "read" && access !== "write") return plain(400, "无效的权限范围");
+    if (session.checking) return plain(409, "已有检查或生成操作进行中，请稍候");
+    if (req.signal.aborted) return plain(409, "请求已取消");
+
+    session.checking = true;
+    clearEndpoint(session);
+    try {
+      const { key, enabled, writable, sources } = state;
+      const check: EndpointCheck = { slug, label, access, enabled, writable, create, at: Date.now(), routes: [] };
+      const disabled = sources.find(source => !source.enabled || !source.config);
+      if (!secure) check.error = "公网入口必须使用 HTTPS";
+      else if (disabled) check.error = `${disabled.name}：组合包来源服务不可用或已禁用`;
+      else if (access === "write" && !writable) check.error = "写开关已关闭，无法申请读写权限";
+      else {
+        const [network, tools] = await Promise.allSettled([
+          endpointProbe(base.origin, slug, req.signal, access),
+          discoverTools(sources, access === "write", req.signal),
+        ]);
+        if (closed || sessionOf(req) !== session) return plain(401, "登录已失效");
+        if (req.signal.aborted) return plain(409, "请求已取消");
+        if (endpointState(slug)?.key !== key) return plain(409, "入口配置或开关已变化，请重新检查");
+        check.at = Date.now();
+        if (tools.status === "fulfilled") Object.assign(check, tools.value);
+        else check.error = "上游探测失败";
+        for (const kind of ["subdomain", "path"] as const) {
+          const route = network.status === "fulfilled" ? network.value[kind] : undefined;
+          check.routes.push({ kind, oauth: route?.oauth ?? "network", team: route?.team ?? "network" });
+        }
+      }
+
+      const ready = !check.error && check.routes.some(route => route.oauth === "ok" && route.team === "ok");
+      const created = create && ready ? createTeamEndpoint(slug, label, access) : undefined;
+      if (created?.replacedCount) check.replacedCount = created.replacedCount;
+      const timer = setTimeout(expireEndpoint, Math.min(ENDPOINT_RESULT_MS, session.expiresAt - Date.now()), session);
+      timer.unref();
+      session.endpoint = { key, check, created, timer };
+      return redirect("/admin");
+    } finally {
+      session.checking = false;
+    }
+  }
+
+  function createTeamEndpoint(slug: string, label: string, access: "read" | "write") {
     const scopes = access === "write" ? ["mcp:read", "mcp:write"] : ["mcp:read"];
 
     const id = randomBytes(12).toString("base64url");
     const rawSecret = randomBytes(24).toString("base64url");
     const tokenHash = hash(rawSecret);
     const createdAt = Date.now();
-    db.query("INSERT INTO hub_team_endpoints (id, slug, label, tokenHash, scopes, createdAt) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(id, slug, label, tokenHash, scopes.join(" "), createdAt);
+    const replacedIds: string[] = [];
+    for (const existing of dynamicEndpoints.values()) {
+      if (existing.slug === slug && existing.label === label) replacedIds.push(existing.id);
+    }
+    db.transaction(() => {
+      for (const oldId of replacedIds) {
+        db.query("DELETE FROM hub_team_endpoints WHERE id=?").run(oldId);
+      }
+      db.query("INSERT INTO hub_team_endpoints (id, slug, label, tokenHash, scopes, createdAt) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(id, slug, label, tokenHash, scopes.join(" "), createdAt);
+    })();
+    for (const oldId of replacedIds) dynamicEndpoints.delete(oldId);
     dynamicEndpoints.set(id, {
       id,
       slug,
@@ -637,14 +781,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
       source: "admin",
       createdAt,
     });
-    session.createdEndpoint = {
-      slug,
-      label,
-      scopes,
-      pathUrl: `${base.origin}/mcp/${slug}/s/${rawSecret}`,
-      subdomainUrl: `${base.protocol}//${slug}.${base.host}/mcp/s/${rawSecret}`,
-    };
-    return redirect("/admin");
+    return { id, secret: rawSecret, replacedCount: replacedIds.length };
   }
 
   function revokeTeamEndpoint(session: Session, form: URLSearchParams): Response {
@@ -657,6 +794,11 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
     if (!dynamicEndpoints.has(id)) return plain(404, "入口不存在或不可删除");
     db.query("DELETE FROM hub_team_endpoints WHERE id=?").run(id);
     dynamicEndpoints.delete(id);
+    for (const owner of sessions.values()) {
+      if (owner.endpoint?.created?.id !== id) continue;
+      clearEndpoint(owner);
+      owner.notice = "Team 密钥已吊销";
+    }
     return redirect("/admin");
   }
 
@@ -790,6 +932,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
     if (
       path === "/admin/toggle" ||
       path === "/admin/revoke" ||
+      path === "/admin/endpoint-check" ||
       path === "/admin/team-create" ||
       path === "/admin/team-revoke" ||
       path === "/admin/probe"
@@ -798,9 +941,12 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
       if (!session) return plain(401, "未登录");
       const form = await readForm(req);
       if (form instanceof Response) return form;
+      if (sessionOf(req) !== session) return plain(401, "登录已失效");
       if (path === "/admin/toggle") return toggleSwitch(session, form);
       if (path === "/admin/revoke") return revokeGrant(session, form);
-      if (path === "/admin/team-create") return createTeamEndpoint(session, form);
+      if (path === "/admin/endpoint-check" || path === "/admin/team-create") {
+        return checkEndpoint(req, session, form, path === "/admin/team-create");
+      }
       if (path === "/admin/team-revoke") return revokeTeamEndpoint(session, form);
       return probeTools(req, session, form);
     }
@@ -810,6 +956,7 @@ export function createAdmin(options: GatewayOptions, oauth: AdminOAuth, prober?:
   function close(): void {
     if (closed) return;
     closed = true;
+    for (const session of sessions.values()) clearEndpoint(session);
     sessions.clear();
     probes.clear();
     fallbackProxy?.close();

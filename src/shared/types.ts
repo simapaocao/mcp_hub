@@ -39,6 +39,7 @@ export interface Principal {
   clientId: string;
   resource: string;
   scopes: string[];
+  geminiDcr?: boolean;
 }
 
 export interface Policy {
